@@ -37,6 +37,14 @@ describe('rewriteDashManifest', () => {
     expect(rewriteDashManifest(MANIFEST, REAL, REAL)).toBe(MANIFEST)
   })
 
+  it('rewrites directory-relative DASH templates, BaseURL, and unescapes XML &amp;', () => {
+    const rel = `<MPD><BaseURL>chunks/</BaseURL><SegmentTemplate media="seg_$Number$.m4s?a=1&amp;b=2" /></MPD>`
+    const out = rewriteDashManifest(rel, REAL, PROXIED)
+    expect(out).toContain('<BaseURL>http://127.0.0.1:5123/stream?url=')
+    expect(out).toContain(encodeURIComponent('https://akumast.net/i/ABC123/seg_$Number$.m4s?a=1&b=2').replaceAll('%24', '$'))
+    expect(out).not.toContain('%26amp%3B')
+  })
+
   it('emits well-formed XML: separators escaped, decodable back to template URLs', () => {
     const out = rewriteDashManifest(MANIFEST, REAL, PROXIED)
     // A raw `&` separator is illegal in XML attributes and made dash.js fail
@@ -108,5 +116,12 @@ data:application/vnd.apple.mpegurl;base64,QUJD`
   it('no-ops when the playlist is not proxied', () => {
     const master = '#EXTM3U\nDFt9TQ-CscU/p.jpg'
     expect(rewriteHlsPlaylist(master, REAL_HLS)).toBe(master)
+  })
+
+  it('rewrites same-site CDN subdomains while keeping unrelated foreign origins direct', () => {
+    const master = '#EXTM3U\nhttps://cdn1.akumast.net/seg/1.ts\nhttps://other.test/2.ts'
+    const out = rewriteHlsPlaylist(master, PROXIED_HLS)
+    expect(out).toContain(wrapped('https://cdn1.akumast.net/seg/1.ts'))
+    expect(out).toContain('https://other.test/2.ts')
   })
 })

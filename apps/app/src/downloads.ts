@@ -1,4 +1,5 @@
 import type { ChapterContent, Engine, Episode, Media } from '@woyomi/core'
+import { clonePlain, createRandomId } from './compat'
 
 export type DownloadState = 'queued' | 'downloading' | 'complete' | 'failed'
 export type DownloadKind = 'pages' | 'text' | 'mp4'
@@ -47,14 +48,24 @@ type ActiveAsset = {
 }
 
 const pollDelayMs = 300
+/** Throttle SQLite progress writes so long video downloads do not fsync every 300ms. */
+const progressPersistIntervalMs = 1500
 /** No byte progress for this long means the native asset is wedged; fail it so the queue can proceed. */
 const stallTimeoutMs = 60_000
 /** How long removed fileIds are remembered to guard against late async writes. */
 const removedRetentionMs = 10 * 60 * 1000
+/** Bounded transient retries per asset (e.g. a 502 or brief mobile drop on page 48/50). */
+const maxAssetAttempts = 3
+
+function isTransientDownloadError(message: string): boolean {
+  if (/download removed|cancelled|invalid url|private targets|404|403|401|410/i.test(message)) return false
+  return /HTTP 5\d\d|HTTP 429|HTTP 408|download failed:|read download:|truncated|stalled|timed out/i.test(message)
+}
 
 export class DownloadManager {
   private listeners = new Set<() => void>()
   private pendingPages = new Map<string, { images: string[]; headers?: Record<string, string> }>()
+  private inFlightEnqueue = new Map<string, Promise<DownloadRecord>>()
   private removedFileIds = new Map<string, number>()
   private processing = false
   private active: ActiveAsset | undefined
@@ -101,7 +112,19 @@ export class DownloadManager {
     return [...new Set(streams.filter((stream) => stream.kind === 'mp4').map((stream) => stream.quality ?? 'MP4'))]
   }
 
-  async enqueueReader(media: Media, episode: Episode): Promise<DownloadRecord> {
+  enqueueReader(media: Media, episode: Episode): Promise<DownloadRecord> {
+    const inflight = this.inFlightEnqueue.get(episode.id)
+    if (inflight) return inflight
+    const promise = this.enqueueReaderInner(media, episode).finally(() => {
+      if (this.inFlightEnqueue.get(episode.id) === promise) {
+        this.inFlightEnqueue.delete(episode.id)
+      }
+    })
+    this.inFlightEnqueue.set(episode.id, promise)
+    return promise
+  }
+
+  private async enqueueReaderInner(media: Media, episode: Episode): Promise<DownloadRecord> {
     const existing = await this.store.get(episode.id)
     if (existing && existing.state !== 'failed') return existing
     if (existing) await this.invoke('remove_download_files', { args: { fileId: existing.fileId } })
@@ -110,9 +133,9 @@ export class DownloadManager {
     const now = Date.now()
     const record: DownloadRecord = {
       id: episode.id,
-      fileId: createFileId(),
-      media: structuredClone(media),
-      episode: structuredClone(episode),
+      fileId: createRandomId(),
+      media: clonePlain(media),
+      episode: clonePlain(episode),
       kind: content.type,
       state: content.type === 'text' ? 'complete' : 'queued',
       assetCount: content.type === 'pages' ? content.images.length : 0,
@@ -129,7 +152,19 @@ export class DownloadManager {
     return saved
   }
 
-  async enqueueVideo(media: Media, episode: Episode, quality: string): Promise<DownloadRecord> {
+  enqueueVideo(media: Media, episode: Episode, quality: string): Promise<DownloadRecord> {
+    const inflight = this.inFlightEnqueue.get(episode.id)
+    if (inflight) return inflight
+    const promise = this.enqueueVideoInner(media, episode, quality).finally(() => {
+      if (this.inFlightEnqueue.get(episode.id) === promise) {
+        this.inFlightEnqueue.delete(episode.id)
+      }
+    })
+    this.inFlightEnqueue.set(episode.id, promise)
+    return promise
+  }
+
+  private async enqueueVideoInner(media: Media, episode: Episode, quality: string): Promise<DownloadRecord> {
     const existing = await this.store.get(episode.id)
     if (existing && existing.state !== 'failed') return existing
     if (existing) await this.invoke('remove_download_files', { args: { fileId: existing.fileId } })
@@ -137,9 +172,9 @@ export class DownloadManager {
     const now = Date.now()
     const record: DownloadRecord = {
       id: episode.id,
-      fileId: createFileId(),
-      media: structuredClone(media),
-      episode: structuredClone(episode),
+      fileId: createRandomId(),
+      media: clonePlain(media),
+      episode: clonePlain(episode),
       kind: 'mp4',
       quality,
       state: 'queued',
@@ -188,7 +223,8 @@ export class DownloadManager {
       // Keep the record discoverable for another remove/retry if native
       // cancellation timed out or the filesystem rejected deletion.
       this.removedFileIds.delete(record.fileId)
-      await this.save({ ...record, state: 'failed', error: errorMessage(error) })
+      const latest = (await this.store.get(id)) ?? record
+      await this.save({ ...latest, state: 'failed', error: errorMessage(error) })
       throw error
     }
     await this.store.remove(id)
@@ -217,7 +253,9 @@ export class DownloadManager {
   }
 
   private kick(): void {
-    void this.processQueue()
+    void this.processQueue().catch((error) => {
+      console.warn('downloads: queue error:', error)
+    })
   }
 
   private async processQueue(): Promise<void> {
@@ -233,7 +271,11 @@ export class DownloadManager {
       }
     } finally {
       this.processing = false
-      if ((await this.store.list()).some((record) => record.state === 'queued')) this.kick()
+      const hasMore = await this.store
+        .list()
+        .then((list) => list.some((record) => record.state === 'queued'))
+        .catch(() => false)
+      if (hasMore) this.kick()
     }
   }
 
@@ -301,7 +343,7 @@ export class DownloadManager {
     for (let index = record.completedAssets; index < images.length; index += 1) {
       const url = images[index]
       if (url === undefined) throw new Error('chapter page is missing')
-      record = await this.downloadAsset(record, index, url, headers ?? {}, index === images.length - 1)
+      record = await this.downloadAssetWithRetry(record, index, url, headers ?? {}, index === images.length - 1)
     }
   }
 
@@ -310,7 +352,33 @@ export class DownloadManager {
     const quality = record.quality ?? 'MP4'
     const stream = streams.find((item) => item.kind === 'mp4' && (item.quality ?? 'MP4') === quality)
     if (!stream) throw new Error(`MP4 quality not found: ${quality}`)
-    await this.downloadAsset(record, 0, stream.url, stream.headers ?? {}, true)
+    await this.downloadAssetWithRetry(record, 0, stream.url, stream.headers ?? {}, true)
+  }
+
+  private async downloadAssetWithRetry(
+    record: DownloadRecord,
+    index: number,
+    url: string,
+    headers: Record<string, string>,
+    last: boolean
+  ): Promise<DownloadRecord> {
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        return await this.downloadAsset(record, index, url, headers, last)
+      } catch (error) {
+        const msg = errorMessage(error)
+        if (this.isRemoved(record) || attempt >= maxAssetAttempts || !isTransientDownloadError(msg)) {
+          throw error
+        }
+        const active = this.active?.fileId === record.fileId ? this.active : undefined
+        if (active) {
+          await this.invoke('cancel_download_asset', { args: { fileId: active.fileId, index: active.index } }).catch(() => undefined)
+          await this.waitUntilStopped(active)
+          if (this.active?.fileId === record.fileId) this.active = undefined
+        }
+        await delay(500 * attempt)
+      }
+    }
   }
 
   private async downloadAsset(
@@ -327,6 +395,9 @@ export class DownloadManager {
     await started
 
     let lastReportedBytes = -1
+    let lastSavedBytes = -1
+    let lastSavedTotal: number | undefined
+    let lastSavedAt = 0
     let lastProgressAt = Date.now()
     while (true) {
       await delay(pollDelayMs)
@@ -341,13 +412,20 @@ export class DownloadManager {
       const downloadedBytes = completedBytes + status.downloadedBytes
       const totalBytes = status.totalBytes === undefined ? undefined : completedBytes + status.totalBytes
       if (status.state === 'downloading') {
+        const now = Date.now()
         if (status.downloadedBytes !== lastReportedBytes) {
           lastReportedBytes = status.downloadedBytes
-          lastProgressAt = Date.now()
-        } else if (Date.now() - lastProgressAt > stallTimeoutMs) {
+          lastProgressAt = now
+        } else if (now - lastProgressAt > stallTimeoutMs) {
           throw new Error('download stalled: no progress')
         }
-        record = await this.save({ ...record, downloadedBytes, totalBytes })
+        const changed = downloadedBytes !== lastSavedBytes || totalBytes !== lastSavedTotal
+        if (changed && (lastSavedAt === 0 || now - lastSavedAt >= progressPersistIntervalMs)) {
+          record = await this.save({ ...record, downloadedBytes, totalBytes })
+          lastSavedBytes = downloadedBytes
+          lastSavedTotal = totalBytes
+          lastSavedAt = now
+        }
         continue
       }
 
@@ -367,7 +445,8 @@ export class DownloadManager {
   }
 
   private async waitUntilStopped(asset: ActiveAsset): Promise<void> {
-    for (let attempt = 0; attempt < 6; attempt += 1) {
+    // Matches the 5s cancellation budget in Rust `remove_download_files`.
+    for (let attempt = 0; attempt < 50; attempt += 1) {
       try {
         const status = (await this.invoke('download_asset_status', {
           args: { fileId: asset.fileId, index: asset.index }
@@ -418,10 +497,6 @@ export class DownloadManager {
       }
     }
   }
-}
-
-function createFileId(): string {
-  return crypto.randomUUID().replace(/[^a-zA-Z0-9-]/g, '')
 }
 
 function localAssetUrl(base: string, record: DownloadRecord, index: number): string {
