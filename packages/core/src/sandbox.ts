@@ -2,10 +2,12 @@ import { z } from 'zod'
 import {
   ChapterContentSchema,
   EpisodeSchema,
+  FetchInitSchema,
   HomeSectionSchema,
   MediaSchema,
   MediaTypeSchema,
   PluginManifestSchema,
+  PreferenceValueSchema,
   SearchResultsSchema,
   StreamSourceSchemaArray
 } from './protocol.js'
@@ -76,6 +78,10 @@ export interface LoadSandboxOptions {
   ctx: SandboxCtx
   /** called once per worker instance, so a crashed worker can be relaunched */
   createTransport: () => SandboxTransport
+  /** optional override for worker load handshake timeout (ms) */
+  loadTimeoutMs?: number
+  /** optional override for per-call timeout (ms) */
+  callTimeoutMs?: number
 }
 
 export interface PluginSandbox {
@@ -87,9 +93,12 @@ export interface PluginSandbox {
 }
 
 type Call = { resolve(value: unknown): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }
+type SandboxState = 'loading' | 'ready' | 'crashed' | 'disposed'
 
 /** Generous ceiling for a single plugin call (and worker ctx request); a wedged worker must not hang callers forever. */
 export const SANDBOX_CALL_TIMEOUT_MS = 120_000
+/** Ceiling for initial bundle evaluation / worker relaunch handshake. */
+export const SANDBOX_LOAD_TIMEOUT_MS = 30_000
 
 const SerializedErrorSchema = z.object({ name: z.string(), message: z.string(), stack: z.string().optional() })
 
@@ -153,45 +162,97 @@ class SandboxRuntime implements PluginSandbox {
 
   private transport!: SandboxTransport
   private pendingCalls = new Map<number, Call>()
+  private allowedSourceIds = new Set<string>()
+  private initialized = false
   private cid = 0
-  private crashed = false
-  private disposed = false
-  private readyPromise: Promise<void>
+  private state: SandboxState = 'loading'
+  private readyPromise!: Promise<void>
   private readyResolve!: () => void
   private readyReject!: (e: Error) => void
+  private loadTimer: ReturnType<typeof setTimeout> | undefined
+  private loadTimeoutMs: number
+  private callTimeoutMs: number
 
   constructor(private opts: LoadSandboxOptions) {
+    this.loadTimeoutMs = opts.loadTimeoutMs ?? SANDBOX_LOAD_TIMEOUT_MS
+    this.callTimeoutMs = opts.callTimeoutMs ?? SANDBOX_CALL_TIMEOUT_MS
+    this.beginLaunch()
+  }
+
+  private beginLaunch(): void {
+    this.state = 'loading'
+    this.clearLoadTimer()
     this.readyPromise = new Promise((resolve, reject) => {
       this.readyResolve = resolve
       this.readyReject = reject
     })
+    // Prevent unhandled rejections if a launch fails while nobody awaits `readyPromise`.
+    this.readyPromise.catch(() => undefined)
     this.launch()
+  }
+
+  private clearLoadTimer(): void {
+    if (this.loadTimer !== undefined) {
+      clearTimeout(this.loadTimer)
+      this.loadTimer = undefined
+    }
   }
 
   private launch(): void {
     const transport = this.opts.createTransport()
     this.transport = transport
-    transport.onMessage((raw) => this.handle(raw))
-    transport.onError((e) => this.handleError(e instanceof Error ? e : new Error(String(e))))
-    transport.post({ type: 'load', code: this.opts.code })
+    this.loadTimer = setTimeout(() => {
+      if (transport !== this.transport || this.state !== 'loading') return
+      this.handleError(new Error('plugin sandbox load timed out'), transport)
+    }, this.loadTimeoutMs)
+    transport.onMessage((raw) => {
+      if (transport !== this.transport) return
+      this.handle(raw, transport)
+    })
+    transport.onError((e) => {
+      if (transport !== this.transport) return
+      this.handleError(e instanceof Error ? e : new Error(String(e)), transport)
+    })
+    try {
+      transport.post({ type: 'load', code: this.opts.code })
+    } catch (e) {
+      this.handleError(e instanceof Error ? e : new Error(String(e)), transport)
+    }
   }
 
-  private handle(raw: unknown): void {
+  private handle(raw: unknown, transport: SandboxTransport): void {
     const parsed = WorkerToMainSchema.safeParse(raw)
     if (!parsed.success) {
-      this.handleError(new Error('plugin sandbox sent a malformed message'))
+      this.handleError(new Error('plugin sandbox sent a malformed message'), transport)
       return
     }
     const msg = parsed.data as WorkerToMain
     switch (msg.type) {
       case 'ready': {
-        this.manifest = msg.manifest
-        this.sources = msg.sources.map((info) => this.proxySource(info))
+        // Only accept `'ready'` once per worker launch; a forged post-ready
+        // `'ready'` message must never hijack another plugin's `manifest.id`.
+        if (this.state !== 'loading') {
+          this.handleError(new Error('unexpected ready message from plugin sandbox'), transport)
+          return
+        }
+        if (this.initialized) {
+          if (msg.manifest.id !== this.manifest.id) {
+            this.handleError(new Error('relaunched plugin changed manifest id'), transport)
+            return
+          }
+        } else {
+          this.manifest = msg.manifest
+          this.allowedSourceIds = new Set(msg.sources.map((info) => info.id))
+          this.sources = msg.sources.map((info) => this.proxySource(info))
+          this.initialized = true
+        }
+        this.clearLoadTimer()
+        this.state = 'ready'
         this.readyResolve()
         break
       }
       case 'loadError': {
-        this.handleError(new Error(msg.message))
+        this.handleError(new Error(msg.message), transport)
         break
       }
       case 'result': {
@@ -204,26 +265,46 @@ class SandboxRuntime implements PluginSandbox {
         break
       }
       case 'req': {
-        // Pin the reply to the transport that received the request: after a
-        // crash+relaunch the stale request's reply must go to the dead worker,
-        // not the new one's fresh cid space.
-        const transport = this.transport
+        // Reject context calls before the sandbox is ready so untrusted
+        // top-level bundle code cannot access a shared fallback namespace.
+        if (this.state !== 'ready' || !this.initialized) {
+          this.replyError(transport, msg.cid, new Error('plugin sandbox is not ready'))
+          break
+        }
         this.service(msg, transport).catch((e) => {
-          transport.post({ type: 'res', cid: msg.cid, ok: false, error: serializeError(e) })
+          this.replyError(transport, msg.cid, e)
         })
         break
       }
     }
   }
 
+  private replyError(transport: SandboxTransport, cid: number, error: unknown): void {
+    if (transport !== this.transport || this.state === 'disposed' || this.state === 'crashed') return
+    try {
+      transport.post({ type: 'res', cid, ok: false, error: serializeError(error) })
+    } catch {
+      // Transport may already be closed.
+    }
+  }
+
   private async service(req: Extract<WorkerToMain, { type: 'req' }>, transport: SandboxTransport): Promise<void> {
-    const pluginId = this.manifest?.id ?? 'plugin'
+    const pluginId = this.manifest.id
     let value: unknown
     switch (req.op) {
       case 'fetch': {
-        const [url, init] = req.args
+        const [url, rawInit] = req.args
+        if (!this.allowedSourceIds.has(req.sourceId)) {
+          throw new Error(`fetch: unknown source for plugin: ${req.sourceId}`)
+        }
         if (typeof url !== 'string') throw new Error('fetch: url must be a string')
-        value = await this.opts.ctx.fetch(req.sourceId, url, init as FetchInit | undefined)
+        let init: FetchInit | undefined
+        if (rawInit !== undefined) {
+          const parsedInit = FetchInitSchema.safeParse(rawInit)
+          if (!parsedInit.success) throw new Error('fetch: invalid init options')
+          init = parsedInit.data
+        }
+        value = await this.opts.ctx.fetch(req.sourceId, url, init)
         break
       }
       case 'cacheGet': {
@@ -247,30 +328,38 @@ class SandboxRuntime implements PluginSandbox {
         break
       }
       case 'prefsGetWithDefault': {
-        const [key, fallback] = req.args as [string, PreferenceValue]
+        const [key, rawFallback] = req.args
         if (typeof key !== 'string') throw new Error('prefsGetWithDefault: key must be a string')
-        value = await this.opts.ctx.prefs.getWithDefault(pluginId, key, fallback)
+        const parsedFallback = PreferenceValueSchema.safeParse(rawFallback)
+        if (!parsedFallback.success) throw new Error('prefsGetWithDefault: invalid fallback value')
+        value = await this.opts.ctx.prefs.getWithDefault(pluginId, key, parsedFallback.data)
         break
       }
       case 'prefsSet': {
-        const [key, v] = req.args as [string, PreferenceValue]
+        const [key, rawValue] = req.args
         if (typeof key !== 'string') throw new Error('prefsSet: key must be a string')
-        await this.opts.ctx.prefs.set(pluginId, key, v)
+        const parsedValue = PreferenceValueSchema.safeParse(rawValue)
+        if (!parsedValue.success) throw new Error('prefsSet: invalid preference value')
+        await this.opts.ctx.prefs.set(pluginId, key, parsedValue.data)
         break
       }
     }
+    if (transport !== this.transport || this.state !== 'ready') return
     transport.post({ type: 'res', cid: req.cid, ok: true, value })
   }
 
-  private handleError(e: Error): void {
-    if (this.crashed) return
-    this.crashed = true
+  private handleError(e: Error, transport?: SandboxTransport): void {
+    if (transport && transport !== this.transport) return
+    if (this.state === 'crashed' || this.state === 'disposed') return
+    this.clearLoadTimer()
+    const wasDisposing = this.state
+    this.state = 'crashed'
     for (const call of this.pendingCalls.values()) {
       clearTimeout(call.timer)
       call.reject(e)
     }
     this.pendingCalls.clear()
-    this.readyReject(e)
+    if (wasDisposing === 'loading') this.readyReject(e)
     // Drop the wedged/crashed worker so a relaunch starts clean instead of
     // leaking the old instance.
     this.transport.terminate()
@@ -283,37 +372,57 @@ class SandboxRuntime implements PluginSandbox {
   invoke(sourceId: string, method: string, args: unknown[]): Promise<unknown> {
     // Happy path posts synchronously so concurrent calls (e.g. searchAll fanning
     // out across a plugin's sources) run in parallel instead of serializing.
-    if (!this.crashed && !this.disposed) return this.callOnce(sourceId, method, args)
+    if (this.state === 'ready') return this.callOnce(sourceId, method, args)
     return this.ensureAlive().then(() => this.callOnce(sourceId, method, args))
   }
 
   private async ensureAlive(): Promise<void> {
-    if (this.disposed) throw new Error('plugin sandbox was disposed')
-    if (!this.crashed) return
-    this.crashed = false
-    this.readyPromise = new Promise((resolve, reject) => {
-      this.readyResolve = resolve
-      this.readyReject = reject
-    })
-    this.launch()
+    if (this.state === 'disposed') throw new Error('plugin sandbox was disposed')
+    if (this.state === 'ready') return
+    if (this.state === 'crashed') {
+      this.beginLaunch()
+    }
+    // Both the caller that triggered relaunch and concurrent callers arriving
+    // while `state === 'loading'` await the same `readyPromise`.
     await this.readyPromise
+    if ((this.state as SandboxState) !== 'ready') throw new Error('plugin sandbox failed to recover')
   }
 
   private callOnce(sourceId: string, method: string, args: unknown[]): Promise<unknown> {
     const cid = ++this.cid
+    const transport = this.transport
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
+        if (!this.pendingCalls.has(cid)) return
         this.pendingCalls.delete(cid)
-        reject(new Error(`plugin call timed out: ${method}`))
-      }, SANDBOX_CALL_TIMEOUT_MS)
+        const error = new Error(`plugin call timed out: ${method}`)
+        reject(error)
+        // Kill the wedged worker so an infinite loop cannot burn CPU forever
+        // or stall subsequent calls; the next call will relaunch cleanly.
+        this.handleError(error, transport)
+      }, this.callTimeoutMs)
       this.pendingCalls.set(cid, { resolve, reject, timer })
-      this.transport.post({ type: 'call', cid, sourceId, method, args })
+      try {
+        transport.post({ type: 'call', cid, sourceId, method, args })
+      } catch (e) {
+        clearTimeout(timer)
+        this.pendingCalls.delete(cid)
+        reject(e instanceof Error ? e : new Error(String(e)))
+      }
     })
   }
 
   terminate(): void {
-    this.disposed = true
-    this.handleError(new Error('plugin sandbox terminated'))
+    const prevState = this.state
+    this.clearLoadTimer()
+    this.state = 'disposed'
+    const error = new Error('plugin sandbox terminated')
+    for (const call of this.pendingCalls.values()) {
+      clearTimeout(call.timer)
+      call.reject(error)
+    }
+    this.pendingCalls.clear()
+    if (prevState === 'loading') this.readyReject(error)
     this.transport.terminate()
   }
 

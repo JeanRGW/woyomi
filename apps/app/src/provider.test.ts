@@ -59,4 +59,31 @@ describe('provider repo index', () => {
     expect(plugins[0]?.lang).toEqual(['pt-br'])
     expect(plugins[1]?.lang).toEqual(['en', 'pt-br'])
   })
+
+  it('rejects non-http artifact URLs, invalid sha256/id, and strips unsafe icon schemes', async () => {
+    const badFile = JSON.stringify({
+      plugins: [
+        { id: 'ok', name: 'Ok', version: '1.0.0', apiVersion: 1, mediaTypes: ['manga'], file: 'javascript:alert(1)', sha256: 'aa'.repeat(32) }
+      ]
+    })
+    await expect(fetchRepoIndex(staticFetch('https://x.io', badFile), 'https://x.io/')).rejects.toThrow(/http or https/)
+
+    const badIcon = JSON.stringify({
+      plugins: [
+        {
+          id: 'ok',
+          name: 'Ok',
+          version: '1.0.0',
+          apiVersion: 1,
+          mediaTypes: ['manga'],
+          file: 'ok.plugin.js?v=2',
+          sha256: 'aa'.repeat(32),
+          icon: 'javascript:alert(1)'
+        }
+      ]
+    })
+    const plugins = await fetchRepoIndex(staticFetch('https://x.io', badIcon), 'https://x.io/repo')
+    expect(plugins[0]?.iconUrl).toBeUndefined()
+    expect(plugins[0]?.manifestUrl).toBe('https://x.io/repo/ok.plugin.json?v=2')
+  })
 })

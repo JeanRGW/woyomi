@@ -15,10 +15,11 @@ import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 
 class MainActivity : TauriActivity() {
-  private var safeTop = 0f
-  private var safeBottom = 0f
-  private var safeLeft = 0f
-  private var safeRight = 0f
+  @Volatile private var safeTop = 0f
+  @Volatile private var safeBottom = 0f
+  @Volatile private var safeLeft = 0f
+  @Volatile private var safeRight = 0f
+  @Volatile private var imeBottom = 0f
 
   private var isPlayerActive = false
   private var savedOrientation: Int? = null
@@ -29,9 +30,8 @@ class MainActivity : TauriActivity() {
 
   private inner class SafeAreaBridge {
     @JavascriptInterface
-    @Synchronized
     fun get(): String =
-      "{\"top\":$safeTop,\"bottom\":$safeBottom,\"left\":$safeLeft,\"right\":$safeRight}"
+      "{\"top\":$safeTop,\"bottom\":$safeBottom,\"left\":$safeLeft,\"right\":$safeRight,\"imeBottom\":$imeBottom}"
   }
 
   private inner class PlayerBridge {
@@ -135,17 +135,19 @@ class MainActivity : TauriActivity() {
     super.onWebViewCreate(webView)
 
     // Android WebView never populates CSS env(safe-area-inset-*), so bridge the
-    // real insets (status bar + display cutout) into CSS custom properties.
+    // real insets (status bar + display cutout + IME keyboard) into CSS custom properties.
     ViewCompat.setOnApplyWindowInsetsListener(webView) { _, insets ->
       val systemBars = insets.getInsets(
         WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
       )
+      val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
       // CSS px == dp; convert physical px so the stylesheet can use the value directly.
       val density = resources.displayMetrics.density
       safeTop = systemBars.top / density
-      safeBottom = systemBars.bottom / density
+      safeBottom = maxOf(systemBars.bottom, ime.bottom) / density
       safeLeft = systemBars.left / density
       safeRight = systemBars.right / density
+      imeBottom = ime.bottom / density
       injectSafeArea(webView)
       insets
     }
@@ -154,7 +156,12 @@ class MainActivity : TauriActivity() {
     webView.addJavascriptInterface(PlayerBridge(), "woyomiPlayer")
 
     if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-      WebViewCompat.addDocumentStartJavaScript(webView, safeAreaScript(), setOf("*"))
+      val allowedOrigins = setOf(
+        "http://tauri.localhost",
+        "https://tauri.localhost",
+        "http://localhost:1420"
+      )
+      WebViewCompat.addDocumentStartJavaScript(webView, safeAreaScript(), allowedOrigins)
     }
     ViewCompat.requestApplyInsets(webView)
   }
@@ -169,6 +176,7 @@ class MainActivity : TauriActivity() {
           style.setProperty('--sab', insets.bottom + 'px');
           style.setProperty('--sal', insets.left + 'px');
           style.setProperty('--sar', insets.right + 'px');
+          style.setProperty('--ime-bottom', (insets.imeBottom || 0) + 'px');
         } catch (error) {}
       }
       if (document.readyState === 'loading') {
@@ -187,6 +195,7 @@ class MainActivity : TauriActivity() {
         style.setProperty('--sab', '${safeBottom}px');
         style.setProperty('--sal', '${safeLeft}px');
         style.setProperty('--sar', '${safeRight}px');
+        style.setProperty('--ime-bottom', '${imeBottom}px');
       })();
     """.trimIndent(), null)
   }

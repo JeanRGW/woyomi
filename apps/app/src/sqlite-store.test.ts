@@ -155,4 +155,11 @@ describe('SqliteStore', () => {
     await expect(store.importJson('{"entries": [{"nope": true}]}')).rejects.toThrow('invalid sync payload')
     expect(await store.list()).toHaveLength(1)
   })
+
+  it('returns undefined instead of crashing on corrupt preference JSON', async () => {
+    await store.preferencesApi().set('__app', 'ok', 'yes')
+    db.table('preferences').set('__app/broken', '{bad json')
+    expect(await store.preferencesApi().get('__app', 'ok')).toBe('yes')
+    expect(await store.preferencesApi().get('__app', 'broken')).toBeUndefined()
+  })
 })
