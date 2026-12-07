@@ -74,7 +74,8 @@ fn is_private_host(host: &str) -> bool {
     if bare.is_empty() || bare == "localhost" || bare.ends_with(".localhost") {
         return true;
     }
-    if let Ok(ip) = IpAddr::from_str(&bare) {
+    let ip_candidate = bare.split('%').next().unwrap_or(&bare);
+    if let Ok(ip) = IpAddr::from_str(ip_candidate) {
         return is_private_ip(ip);
     }
     false
@@ -1493,7 +1494,7 @@ fn stream_proxy(downloads_root: PathBuf) -> Result<StreamProxy, String> {
     let serve_token = token.clone();
     let _stream_proxy = std::thread::Builder::new()
         .name("woyomi-stream-proxy".to_string())
-        .spawn(move || serve_streams(server, downloads_root, Arc::new(runtime), client, serve_token))
+        .spawn(move || serve_streams(server, downloads_root, Arc::new(runtime), client, serve_token, port))
         .map_err(|e| format!("start stream proxy: {e}"))?;
     *current = Some(StreamProxy {
         port,
@@ -1579,6 +1580,41 @@ fn respond_with_status(
         .map_err(|e| format!("respond: {e}"))
 }
 
+fn registrable_site_key(hostname: &str) -> Option<String> {
+    const MULTI_PART_SLDS: &[&str] = &["ac", "co", "com", "edu", "gob", "gov", "mil", "net", "nom", "org"];
+    let host = hostname.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || IpAddr::from_str(host.trim_start_matches('[').trim_end_matches(']')).is_ok() {
+        return None;
+    }
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let tld = *parts.last()?;
+    let sld = parts[parts.len() - 2];
+    if parts.len() >= 3 && tld.len() == 2 && MULTI_PART_SLDS.contains(&sld) {
+        Some(parts[parts.len() - 3..].join("."))
+    } else {
+        Some(parts[parts.len() - 2..].join("."))
+    }
+}
+
+fn is_same_site_url(candidate: &url::Url, reference: &url::Url) -> bool {
+    if candidate.origin() == reference.origin() {
+        return true;
+    }
+    let Some(host_a) = candidate.host_str() else {
+        return false;
+    };
+    let Some(host_b) = reference.host_str() else {
+        return false;
+    };
+    match (registrable_site_key(host_a), registrable_site_key(host_b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
 fn is_hls_playlist(target: &url::Url, content_type: Option<&str>) -> bool {
     if let Some(ct) = content_type {
         let mime = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
@@ -1589,12 +1625,14 @@ fn is_hls_playlist(target: &url::Url, content_type: Option<&str>) -> bool {
     target.path().to_ascii_lowercase().ends_with(".m3u8")
 }
 
-/// Rewrite HLS playlist URIs (relative and absolute http/https) so native HLS
-/// players (iOS/macOS WKWebView) and multi-CDN streams stay routed through the
-/// authenticated localhost proxy with the original request headers.
+/// Rewrite HLS playlist URIs (relative and same-site absolute http/https) so
+/// native HLS players (iOS/macOS WKWebView) and multi-CDN streams stay routed
+/// through the authenticated localhost proxy without forwarding caller headers
+/// to unrelated third-party origins or triggering client double-rewriting.
 fn rewrite_hls_playlist_native(
     playlist: &str,
     target_url: &url::Url,
+    port: u16,
     token: &str,
     headers_param: Option<&str>,
 ) -> String {
@@ -1609,12 +1647,15 @@ fn rewrite_hls_playlist_native(
         if !matches!(resolved.scheme(), "http" | "https") {
             return uri.to_string();
         }
+        if !is_same_site_url(&resolved, target_url) {
+            return uri.to_string();
+        }
         let mut ser = url::form_urlencoded::Serializer::new(String::new());
         ser.append_pair("url", resolved.as_str());
         if let Some(hdrs) = headers_param {
             ser.append_pair("headers", hdrs);
         }
-        format!("/t/{token}/stream?{}", ser.finish())
+        format!("http://127.0.0.1:{port}/t/{token}/stream?{}", ser.finish())
     };
 
     playlist
@@ -1661,6 +1702,7 @@ fn serve_streams(
     runtime: Arc<tokio::runtime::Runtime>,
     client: reqwest::Client,
     token: String,
+    port: u16,
 ) {
     for request in server.incoming_requests() {
         let client = client.clone();
@@ -1693,7 +1735,7 @@ fn serve_streams(
             } else if request.url().starts_with(&format!("/t/{token}/covers/")) {
                 serve_cover(&downloads_root, &token, request)
             } else if request.url().starts_with(&format!("/t/{token}/stream")) {
-                proxy_one(runtime, &client, &token, request)
+                proxy_one(runtime, &client, port, &token, request)
             } else {
                 respond_empty(request, 404)
             };
@@ -1803,6 +1845,7 @@ const ALLOWED_PROXY_HEADERS: &[&str] = &[
 fn proxy_one(
     runtime: Arc<tokio::runtime::Runtime>,
     client: &reqwest::Client,
+    port: u16,
     token: &str,
     request: tiny_http::Request,
 ) -> Result<(), String> {
@@ -1915,7 +1958,8 @@ fn proxy_one(
             .map_err(|e| format!("respond: {e}"));
     }
 
-    let rewrite_hls = status.is_success() && is_hls_playlist(&target_url, upstream_content_type.as_deref());
+    let final_url = resp.url().clone();
+    let rewrite_hls = status.is_success() && is_hls_playlist(&final_url, upstream_content_type.as_deref());
 
     // Small responses (playlists, media segments) are read fully before
     // responding: if the upstream goes silent, the player gets a clean 502 it
@@ -1935,7 +1979,7 @@ fn proxy_one(
             };
             let payload: Vec<u8> = if rewrite_hls {
                 if let Ok(text) = std::str::from_utf8(&body) {
-                    rewrite_hls_playlist_native(text, &target_url, token, headers_param.as_deref())
+                    rewrite_hls_playlist_native(text, &final_url, port, token, headers_param.as_deref())
                         .into_bytes()
                 } else {
                     body.to_vec()
@@ -1972,7 +2016,7 @@ fn proxy_one(
             if prefix.len() < BUFFER_LIMIT as usize {
                 let payload = if rewrite_hls {
                     if let Ok(text) = std::str::from_utf8(&prefix) {
-                        rewrite_hls_playlist_native(text, &target_url, token, headers_param.as_deref())
+                        rewrite_hls_playlist_native(text, &final_url, port, token, headers_param.as_deref())
                             .into_bytes()
                     } else {
                         prefix
@@ -2534,6 +2578,7 @@ mod tests {
             "[::ffff:8.8.8.8]",
             "[fc00::1]",
             "[fe90::1]",
+            "[fe80::1%25eth0]",
             "[64:ff9b::1]",
             "[64:ff9b::7f00:1]",
         ] {
@@ -2554,11 +2599,13 @@ mod tests {
     #[test]
     fn rewrites_hls_playlists_through_native_proxy() {
         let base = url::Url::parse("https://api.example/dir/master.m3u8").unwrap();
-        let playlist = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\nseg1.ts\nhttps://cdn2.example/seg2.ts\n";
-        let out = rewrite_hls_playlist_native(playlist, &base, "tok", Some("{\"Referer\":\"https://s/\"}"));
-        assert!(out.contains("/t/tok/stream?url=https%3A%2F%2Fapi.example%2Fdir%2Finit.mp4"));
-        assert!(out.contains("/t/tok/stream?url=https%3A%2F%2Fapi.example%2Fdir%2Fseg1.ts"));
-        assert!(out.contains("/t/tok/stream?url=https%3A%2F%2Fcdn2.example%2Fseg2.ts"));
+        let playlist = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\nseg1.ts\nhttps://cdn2.api.example/seg2.ts\nhttps://other.test/seg3.ts\n";
+        let out = rewrite_hls_playlist_native(playlist, &base, 4200, "tok", Some("{\"Referer\":\"https://s/\"}"));
+        assert!(out.contains("http://127.0.0.1:4200/t/tok/stream?url=https%3A%2F%2Fapi.example%2Fdir%2Finit.mp4"));
+        assert!(out.contains("http://127.0.0.1:4200/t/tok/stream?url=https%3A%2F%2Fapi.example%2Fdir%2Fseg1.ts"));
+        assert!(out.contains("http://127.0.0.1:4200/t/tok/stream?url=https%3A%2F%2Fcdn2.api.example%2Fseg2.ts"));
+        assert!(out.contains("\nhttps://other.test/seg3.ts"));
+        assert!(!out.contains("other.test%2Fseg3.ts"));
     }
 
     #[test]
