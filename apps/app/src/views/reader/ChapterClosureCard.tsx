@@ -35,6 +35,11 @@ export function ChapterClosureCard({
   const [isInView, setIsInView] = useState(isVirtualPage)
   const [secondsLeft, setSecondsLeft] = useState<number | null>(null)
   const cancelledRef = useRef(false)
+  const advancedRef = useRef(false)
+  const onNextRef = useRef(onNext)
+  useEffect(() => {
+    onNextRef.current = onNext
+  })
 
   // Track if card is visibly in the viewport for scrollable readers (Continuous/Novel)
   useEffect(() => {
@@ -53,33 +58,37 @@ export function ChapterClosureCard({
           setIsInView(entry.isIntersecting)
         }
       },
-      { threshold: 0.5 }
+      { threshold: 0.15 }
     )
     observer.observe(el)
     return () => observer.disconnect()
   }, [isVirtualPage])
 
   // Initiate countdown ONLY when the card is both in view and scroll position is at the end
+  const hasNext = Boolean(nextEpisode && onNext)
   useEffect(() => {
-    if (!isInView || !canAutoAdvance || !autoNext || !nextEpisode || !onNext || cancelledRef.current) {
+    if (!isInView || !canAutoAdvance || !autoNext || !hasNext || cancelledRef.current || advancedRef.current) {
       setSecondsLeft(null)
       return
     }
     setSecondsLeft(COUNTDOWN_SECONDS)
-  }, [isInView, canAutoAdvance, autoNext, nextEpisode, onNext])
+  }, [isInView, canAutoAdvance, autoNext, hasNext, nextEpisode?.id])
 
   // Timer countdown
   useEffect(() => {
-    if (secondsLeft === null || secondsLeft <= 0 || !onNext) return
+    if (secondsLeft === null || secondsLeft <= 0) return
     const timer = window.setTimeout(() => {
       if (secondsLeft === 1) {
-        onNext()
+        if (!advancedRef.current) {
+          advancedRef.current = true
+          onNextRef.current?.()
+        }
       } else {
         setSecondsLeft((s) => (s !== null ? s - 1 : null))
       }
     }, 1000)
     return () => window.clearTimeout(timer)
-  }, [secondsLeft, onNext])
+  }, [secondsLeft])
 
   const cancelAutoNext = () => {
     cancelledRef.current = true

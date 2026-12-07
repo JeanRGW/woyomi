@@ -108,7 +108,7 @@ export function ReaderChrome({
         aria-hidden={!visible}
         className={`absolute inset-x-0 bottom-0 z-20 transition-[opacity,transform] ${visible ? 'translate-y-0 opacity-100' : 'pointer-events-none translate-y-2 opacity-0'}`}
       >
-        <div className="bg-ink/85 px-2 pt-1.5 backdrop-blur" style={{ paddingBottom: 'var(--sab)' }}>
+        <div className="bg-ink/85 px-2 py-1.5 backdrop-blur">
           {seekMax !== undefined && seekMax > 0 && seekValue !== undefined && onSeek && (
             <input
               type="range"
@@ -120,7 +120,8 @@ export function ReaderChrome({
               aria-label={t('reader.seek')}
               aria-valuetext={pageLabel}
               onChange={(event) => onSeek(Number(event.target.value))}
-              className="block h-5 w-full cursor-pointer accent-accent disabled:cursor-default"
+              style={{ touchAction: 'none' }}
+              className="block h-8 w-full cursor-pointer accent-accent disabled:cursor-default [@media(pointer:coarse)]:h-11"
             />
           )}
           <div className="flex items-center gap-1">

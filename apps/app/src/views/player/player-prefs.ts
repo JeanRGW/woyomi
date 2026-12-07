@@ -89,11 +89,15 @@ export function usePlayerPrefs(prefs: PreferencesApi): {
 
   useEffect(() => {
     let cancelled = false
-    loadPlayerPrefs(prefs).then((p) => {
-      if (cancelled) return
-      setValues(p)
-      setLoaded(true)
-    })
+    loadPlayerPrefs(prefs)
+      .then((p) => {
+        if (cancelled) return
+        setValues(p)
+        setLoaded(true)
+      })
+      .catch(() => {
+        if (!cancelled) setLoaded(true)
+      })
     return () => {
       cancelled = true
     }

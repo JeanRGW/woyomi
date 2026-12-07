@@ -117,13 +117,18 @@ export function useReaderPrefs(prefs: PreferencesApi, titleKey?: string): UseRea
 
   useEffect(() => {
     let cancelled = false
-    void loadReaderPrefsWithMeta(prefs, titleKey).then(({ prefs: merged, global, hasTitleOverride }) => {
-      if (cancelled) return
-      globalPrefsRef.current = global
-      setValues(merged)
-      setHasTitleOverride(hasTitleOverride)
-      setLoaded(true)
-    })
+    void loadReaderPrefsWithMeta(prefs, titleKey)
+      .then(({ prefs: merged, global, hasTitleOverride }) => {
+        if (cancelled) return
+        globalPrefsRef.current = global
+        setValues(merged)
+        setHasTitleOverride(hasTitleOverride)
+        setLoaded(true)
+      })
+      .catch((error) => {
+        console.warn('reader prefs load failed; using defaults:', error)
+        if (!cancelled) setLoaded(true)
+      })
 
     return () => {
       cancelled = true

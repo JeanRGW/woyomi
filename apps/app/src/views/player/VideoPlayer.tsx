@@ -45,6 +45,7 @@ import {
 } from './player-state'
 import {
   canUsePictureInPicture,
+  canUsePlayerFullscreen,
   enterAndroidPlayerMode,
   enterPictureInPicture,
   enterPlayerFullscreen,
@@ -53,9 +54,10 @@ import {
   hasAndroidPlayerBridge,
   isInPictureInPicture,
   isPlayerFullscreen,
-  requestScreenWakeLock,
-  setAndroidPlayerPlaying
+  setAndroidPlayerPlaying,
+  unlockPlayerOrientation
 } from './player-platform'
+import { useWakeLock } from '../reader/useWakeLock'
 
 interface VideoPlayerProps {
   runtime: AppRuntime
@@ -271,7 +273,9 @@ export function VideoPlayer({
   const dashRef = useRef<DashPlayer>()
   const dashAutoRef = useRef(true)
   const streamKindRef = useRef<StreamSource['kind']>('mp4')
-  const wakeLockRef = useRef<{ release(): Promise<void> }>()
+  const isLiveRef = useRef(false)
+  const rebuildingRef = useRef(false)
+  const currentTimeRef = useRef(0)
   const hideTimerRef = useRef<number>()
   const feedbackTimerRef = useRef<number>()
   const resumeTimerRef = useRef<number>()
@@ -337,6 +341,7 @@ export function VideoPlayer({
   // switch and must not re-run (and tear down) the stream/listener effects.
   const translateRef = useRef(t)
   const [positionLoaded, setPositionLoaded] = useState(false)
+  const [selectionReady, setSelectionReady] = useState(false)
   const [selectedStreamIndex, setSelectedStreamIndex] = useState(0)
   const [sourceRevision, setSourceRevision] = useState(0)
   const [paused, setPaused] = useState(true)
@@ -376,6 +381,8 @@ export function VideoPlayer({
   const [selectedAudio, setSelectedAudio] = useState('')
   const [inFullscreen, setInFullscreen] = useState(false)
   const [inPictureInPicture, setInPictureInPicture] = useState(false)
+  const [canUseFullscreen, setCanUseFullscreen] = useState(false)
+  const [canUsePiP, setCanUsePiP] = useState(false)
 
   const selectedStream = streams[selectedStreamIndex]
   const streamLabels = getStreamLabels(streams)
@@ -391,6 +398,7 @@ export function VideoPlayer({
     preferredQualityRef.current = prefs.preferredQuality
     subtitleLanguageRef.current = prefs.subtitleLanguage
     fatalErrorRef.current = fatalError
+    currentTimeRef.current = currentTime
     translateRef.current = t
     mediaActionsRef.current = { seekBy, previous: goToPrevious, next: goToNext }
     keyboardActionsRef.current = {
@@ -431,32 +439,53 @@ export function VideoPlayer({
 
   useEffect(() => {
     let cancelled = false
-    getPlaybackPosition(runtime.engine.prefs, episode.id).then((position) => {
-      if (cancelled) return
-      initialPositionRef.current = position
-      setPositionLoaded(true)
-    })
+    getPlaybackPosition(runtime.engine.prefs, episode.id)
+      .then((position) => {
+        if (cancelled) return
+        initialPositionRef.current = position
+        setPositionLoaded(true)
+      })
+      .catch(() => {
+        if (!cancelled) setPositionLoaded(true)
+      })
     return () => {
       cancelled = true
     }
   }, [runtime.engine.prefs, episode.id])
 
   useEffect(() => {
-    if (!prefsLoaded || selectionInitializedRef.current) return
-    selectionInitializedRef.current = true
-    if (prefs.preferredAudio) {
-      const audioIndex = streams.findIndex((stream) => stream.audio?.trim() === prefs.preferredAudio)
-      if (audioIndex >= 0) {
-        setSelectedStreamIndex(audioIndex)
-        return
+    if (!prefsLoaded) return
+    const currentValid = localUrl || (streams.length > 0 && !!streams[selectedStreamIndex])
+    if (selectionInitializedRef.current && currentValid) {
+      setSelectionReady(true)
+      return
+    }
+    if (streams.length > 0 || localUrl) {
+      selectionInitializedRef.current = true
+      if (prefs.preferredAudio) {
+        const audioIndex = streams.findIndex((stream) => stream.audio?.trim() === prefs.preferredAudio)
+        if (audioIndex >= 0) {
+          setSelectedStreamIndex(audioIndex)
+          setSelectionReady(true)
+          return
+        }
+      }
+      // Sources without per-audio streams keep the legacy behavior where the
+      // quality preference doubles as the provider/quality stream label.
+      if (!streams.some((stream) => stream.audio?.trim())) {
+        const preferredIndex = getStreamLabels(streams).findIndex((label) => label === prefs.preferredQuality)
+        if (preferredIndex >= 0) {
+          setSelectedStreamIndex(preferredIndex)
+          setSelectionReady(true)
+          return
+        }
+      }
+      if (!localUrl && streams.length > 0 && !streams[selectedStreamIndex]) {
+        setSelectedStreamIndex(0)
       }
     }
-    // Sources without per-audio streams keep the legacy behavior where the
-    // quality preference doubles as the provider/quality stream label.
-    if (streams.some((stream) => stream.audio?.trim())) return
-    const preferredIndex = getStreamLabels(streams).findIndex((label) => label === prefs.preferredQuality)
-    if (preferredIndex >= 0) setSelectedStreamIndex(preferredIndex)
-  }, [prefsLoaded, prefs.preferredAudio, prefs.preferredQuality, streams])
+    setSelectionReady(true)
+  }, [prefsLoaded, prefs.preferredAudio, prefs.preferredQuality, streams, localUrl, selectedStreamIndex])
 
   useEffect(() => {
     if (prefsLoaded) enterAndroidPlayerMode(prefs.autoRotate)
@@ -481,6 +510,7 @@ export function VideoPlayer({
       const ranges = toTimeRanges(video.seekable)
       const live = isLiveStream(streamKindRef.current, video.duration, hlsLiveRef.current)
       const timelineDuration = live ? 0 : getVodDuration(video.duration, ranges)
+      isLiveRef.current = live
       setSeekStart(ranges[0]?.[0] ?? 0)
       setSeekEnd(ranges[ranges.length - 1]?.[1] ?? 0)
       setDuration(timelineDuration)
@@ -490,38 +520,60 @@ export function VideoPlayer({
     const syncBuffered = () => setBufferedEnd(getBufferedEnd(toTimeRanges(video.buffered), video.currentTime))
     const syncNativeSubtitleTracks = () => {
       if (hlsRef.current || dashRef.current || video.textTracks.length === 0) return
-      const tracks = Array.from(video.textTracks).map((track, index) => ({
-        id: index,
-        label: track.label || track.language || String(index + 1),
-        lang: track.language || undefined
-      }))
+      const allTracks = Array.from(video.textTracks)
+      const tracks: TrackChoice[] = []
+      for (const [index, track] of allTracks.entries()) {
+        if (track.kind !== 'subtitles' && track.kind !== 'captions') continue
+        tracks.push({
+          id: index,
+          label: track.label || track.language || String(tracks.length + 1),
+          lang: track.language || undefined
+        })
+      }
       setSubtitleTracks(tracks)
+      if (tracks.length === 0) {
+        setSelectedSubtitle('off')
+        return
+      }
       if (!subtitlePreferenceAppliedRef.current) {
         subtitlePreferenceAppliedRef.current = true
-        const preferred = tracks.find((track) => track.lang === subtitleLanguageRef.current)
+        const preferred = subtitleLanguageRef.current
+          ? tracks.find((track) => track.lang === subtitleLanguageRef.current)
+          : undefined
         if (preferred) {
-          for (const [index, track] of Array.from(video.textTracks).entries()) track.mode = index === preferred.id ? 'showing' : 'disabled'
+          for (const item of tracks) {
+            const track = allTracks[item.id]
+            if (track) track.mode = item.id === preferred.id ? 'showing' : 'disabled'
+          }
           const selected = String(preferred.id)
           lastSubtitleRef.current = selected
           setSelectedSubtitle(selected)
           return
         }
       }
-      const showingIndex = Array.from(video.textTracks).findIndex((track) => track.mode === 'showing')
-      if (showingIndex >= 0) {
-        const selected = String(showingIndex)
+      const showing = tracks.find((item) => allTracks[item.id]?.mode === 'showing')
+      if (showing) {
+        const selected = String(showing.id)
         lastSubtitleRef.current = selected
         setSelectedSubtitle(selected)
       } else {
         setSelectedSubtitle('off')
       }
     }
+    const canPersistPosition = () =>
+      initialRestoreDoneRef.current
+      && !pendingSeekRef.current
+      && !hlsLiveRef.current
+      && !isLiveRef.current
+      && !video.ended
+      && video.currentTime > 0
     const savePosition = () => {
-      if (!video.ended && video.currentTime > 0) savePlaybackPosition(runtime.engine.prefs, episode.id, video.currentTime)
+      if (canPersistPosition()) savePlaybackPosition(runtime.engine.prefs, episode.id, video.currentTime)
     }
     const attemptPlay = () => {
       if (!playIntentRef.current) return
-      void video.play().catch(() => {
+      void video.play().catch((playError: unknown) => {
+        if (playError instanceof DOMException && playError.name === 'AbortError') return
         playIntentRef.current = false
         setPaused(true)
         setBuffering(false)
@@ -547,6 +599,8 @@ export function VideoPlayer({
       const delta = video.currentTime - pendingSeek.target
       if (Math.abs(delta) <= 1 || delta > 1) {
         pendingSeekRef.current = undefined
+      } else if (video.seekable.length === 0) {
+        return
       } else if (pendingSeek.attempts < 2 && !video.seeking) {
         pendingSeek.attempts += 1
         video.currentTime = clampToMedia(video, pendingSeek.target)
@@ -556,6 +610,9 @@ export function VideoPlayer({
       }
     }
     const restorePlayback = () => {
+      const root = rootRef.current
+      if (root) setCanUseFullscreen(canUsePlayerFullscreen(root, video))
+      setCanUsePiP(canUsePictureInPicture(video))
       const timelineDuration = syncTimeline()
       syncNativeSubtitleTracks()
       const pending = pendingPlaybackRef.current
@@ -576,7 +633,7 @@ export function VideoPlayer({
       if (target !== undefined && Number.isFinite(target)) {
         // Tracked until confirmed (see settlePendingSeek): clearing the
         // pending position here loses it when the seek can't take effect yet.
-        pendingSeekRef.current = { target, attempts: 1 }
+        pendingSeekRef.current = { target, attempts: video.seekable.length > 0 ? 1 : 0 }
         video.currentTime = clampToMedia(video, target)
         setCurrentTime(video.currentTime)
       }
@@ -592,7 +649,7 @@ export function VideoPlayer({
       syncBuffered()
       settlePendingSeek()
       const now = Date.now()
-      if (!video.ended && video.currentTime > 0 && now - lastPositionSaveRef.current >= 5000) {
+      if (canPersistPosition() && now - lastPositionSaveRef.current >= 5000) {
         lastPositionSaveRef.current = now
         savePlaybackPosition(runtime.engine.prefs, episode.id, video.currentTime)
       }
@@ -605,6 +662,7 @@ export function VideoPlayer({
       setFatalError(undefined)
     }
     const onPause = () => {
+      if (!rebuildingRef.current && video.currentSrc) playIntentRef.current = false
       setPaused(true)
       setBuffering(false)
       savePosition()
@@ -613,6 +671,8 @@ export function VideoPlayer({
       setBuffering(false)
       syncTimeline()
       loadSettledRef.current = true
+      stallStrikesRef.current = 0
+      lastProgressRef.current.at = Date.now()
       settlePendingSeek()
     }
     const onSeeked = () => {
@@ -638,8 +698,6 @@ export function VideoPlayer({
       setMuted(video.muted)
     }
     const onRateChange = () => setPlaybackRateState(video.playbackRate)
-    const onEnterPictureInPicture = () => setInPictureInPicture(true)
-    const onLeavePictureInPicture = () => setInPictureInPicture(false)
 
     video.addEventListener('loadedmetadata', restorePlayback)
     video.addEventListener('durationchange', syncTimeline)
@@ -656,14 +714,17 @@ export function VideoPlayer({
     video.addEventListener('error', onError)
     video.addEventListener('volumechange', onVolumeChange)
     video.addEventListener('ratechange', onRateChange)
-    video.addEventListener('enterpictureinpicture', onEnterPictureInPicture)
-    video.addEventListener('leavepictureinpicture', onLeavePictureInPicture)
     video.textTracks.addEventListener('addtrack', syncNativeSubtitleTracks)
     video.textTracks.addEventListener('removetrack', syncNativeSubtitleTracks)
     video.textTracks.addEventListener('change', syncNativeSubtitleTracks)
 
     const onVisibilityChange = () => {
-      if (document.visibilityState === 'hidden') savePosition()
+      if (document.visibilityState === 'hidden') {
+        savePosition()
+      } else if (document.visibilityState === 'visible') {
+        stallStrikesRef.current = 0
+        lastProgressRef.current.at = Date.now()
+      }
     }
     const onPageHide = () => savePosition()
     document.addEventListener('visibilitychange', onVisibilityChange)
@@ -686,19 +747,17 @@ export function VideoPlayer({
       video.removeEventListener('error', onError)
       video.removeEventListener('volumechange', onVolumeChange)
       video.removeEventListener('ratechange', onRateChange)
-      video.removeEventListener('enterpictureinpicture', onEnterPictureInPicture)
-      video.removeEventListener('leavepictureinpicture', onLeavePictureInPicture)
       video.textTracks.removeEventListener('addtrack', syncNativeSubtitleTracks)
       video.textTracks.removeEventListener('removetrack', syncNativeSubtitleTracks)
       video.textTracks.removeEventListener('change', syncNativeSubtitleTracks)
       document.removeEventListener('visibilitychange', onVisibilityChange)
       window.removeEventListener('pagehide', onPageHide)
     }
-  }, [runtime.engine.prefs, episode.id, positionLoaded])
+  }, [runtime.engine.prefs, episode.id])
 
   useEffect(() => {
     const video = videoRef.current
-    if (!video || !prefsLoaded || !positionLoaded || !selectionInitializedRef.current) return
+    if (!video || !prefsLoaded || !positionLoaded || !selectionReady) return
 
     const source = localUrl ? { url: localUrl, kind: 'mp4' as const } : selectedStream
     if (!source) {
@@ -712,8 +771,11 @@ export function VideoPlayer({
     let hls: Hls | undefined
     let dash: DashPlayer | undefined
     let dashObjectUrl: string | undefined
+    let dashAbortController: AbortController | undefined
+    let dashFetchTimer: number | undefined
     let networkRetries = 0
     let mediaRetries = 0
+    let lastHlsRetryAt = 0
 
     setBuffering(true)
     streamKindRef.current = source.kind
@@ -749,6 +811,11 @@ export function VideoPlayer({
       postSkipRebuildsRef.current = 0
     }
 
+    const getEffectivePlaybackTime = () =>
+      pendingPlaybackRef.current?.time
+      ?? pendingSeekRef.current?.target
+      ?? (video.currentTime > 0 ? video.currentTime : currentTimeRef.current)
+
     const fail = (message: string) => {
       if (cancelled || failed) return
       failed = true
@@ -760,7 +827,7 @@ export function VideoPlayer({
         : findFallbackStreamIndex(streams, attemptedStreamsRef.current, selectedStream?.audio)
       if (fallbackIndex >= 0) {
         recordPlayerDebug(runtime.engine.prefs, 'fallback', { index: fallbackIndex, audio: selectedStream?.audio ?? '' })
-        pendingPlaybackRef.current = { time: video.currentTime, play: playIntentRef.current }
+        pendingPlaybackRef.current = { time: getEffectivePlaybackTime(), play: playIntentRef.current }
         setSeekFeedback(translateRef.current('player.tryingAnotherStream'))
         window.clearTimeout(feedbackTimerRef.current)
         feedbackTimerRef.current = window.setTimeout(() => setSeekFeedback(undefined), 2200)
@@ -867,7 +934,13 @@ export function VideoPlayer({
       }
       const stuckSeeking =
         (seekingSinceRef.current > 0 && now - seekingSinceRef.current >= SEEK_STUCK_MS) || false
-      const shouldPlay = playIntentRef.current && !video.ended && (!video.seeking || stuckSeeking)
+      const pageVisibleOrPip = document.visibilityState === 'visible' || isInPictureInPicture(video)
+      const shouldPlay =
+        playIntentRef.current
+        && (!loadSettledRef.current || !video.paused)
+        && !video.ended
+        && (!video.seeking || stuckSeeking)
+        && pageVisibleOrPip
 
       if (progressed) {
         failed = false
@@ -887,6 +960,11 @@ export function VideoPlayer({
         if (stallRecoveriesRef.current > 0 && now - stallRecoveryAtRef.current > STALL_STABLE_MS) {
           stallRecoveriesRef.current = 0
           suspectedFragmentRef.current = undefined
+        }
+        if ((networkRetries > 0 || mediaRetries > 0) && lastHlsRetryAt > 0 && now - lastHlsRetryAt > STALL_STABLE_MS) {
+          networkRetries = 0
+          mediaRetries = 0
+          lastHlsRetryAt = 0
         }
         const suspected = suspectedFragmentRef.current
         if (suspected && !playbackFragmentContains(suspected, video.currentTime)) {
@@ -1000,7 +1078,10 @@ export function VideoPlayer({
       if (source.kind === 'dash') {
         // MPEG-DASH via MSE (dash.js, lazy-loaded like hls.js). Auto quality only (YAGNI:
         // no manual level UI); per-audio choice stays as separate streams from the plugin.
-        if (typeof window.MediaSource === 'undefined') {
+        const hasMediaSource =
+          typeof window.MediaSource !== 'undefined'
+          || typeof (window as { ManagedMediaSource?: unknown }).ManagedMediaSource !== 'undefined'
+        if (!hasMediaSource) {
           fail(translateRef.current('player.dashUnsupported'))
           return
         }
@@ -1008,9 +1089,14 @@ export function VideoPlayer({
           // Segment templates are root-relative (`/i/.../$RepresentationID$...`); after
           // proxying they must be rewrapped or dash.js resolves them against the proxy
           // base and 404s. Fetch + rewrite + Blob keeps $ variables intact.
-          const manifestRes = await fetch(url)
+          dashAbortController = new AbortController()
+          dashFetchTimer = window.setTimeout(() => dashAbortController?.abort(), 15_000)
+          const manifestRes = await fetch(url, { signal: dashAbortController.signal })
+          window.clearTimeout(dashFetchTimer)
+          dashFetchTimer = undefined
           if (!manifestRes.ok) throw new Error(`DASH manifest -> HTTP ${manifestRes.status}`)
           const manifestText = await manifestRes.text()
+          if (cancelled) return
           const rewritten = rewriteDashManifest(manifestText, source.url, url)
           const blobUrl = URL.createObjectURL(new Blob([rewritten], { type: 'application/dash+xml' }))
           if (cancelled) {
@@ -1046,7 +1132,7 @@ export function VideoPlayer({
             if (pending && Number.isFinite(pending.time)) {
               pendingPlaybackRef.current = undefined
               playIntentRef.current = pending.play
-              pendingSeekRef.current = { target: pending.time, attempts: 1 }
+              pendingSeekRef.current = { target: pending.time, attempts: video.seekable.length > 0 ? 1 : 0 }
               player.seek(clampToMedia(video, pending.time))
             }
           })
@@ -1061,9 +1147,17 @@ export function VideoPlayer({
               event?: { type?: string }
               error?: { code?: unknown; message?: unknown; data?: unknown }
             }
+            const code = typeof err?.error?.code === 'number' ? err.error.code : undefined
+            // Transient segment/caption/time-sync errors are retried by dash.js
+            // (and caught by the stall watchdog if recovery stalls permanently).
+            const nonFatalDashCodes = new Set([12, 16, 17, 27, 28, 29, 33])
+            if (code !== undefined && nonFatalDashCodes.has(code)) {
+              console.warn('[dash] non-fatal playback error:', { code, message: err?.error?.message })
+              return
+            }
             console.error('[dash] fatal playback error', {
               eventType: err?.event?.type,
-              code: err?.error?.code,
+              code,
               message: err?.error?.message,
               data: err?.error?.data,
               streamIndex: selectedStreamIndex,
@@ -1073,6 +1167,9 @@ export function VideoPlayer({
           })
           player.initialize(video, blobUrl, playIntentRef.current)
         } catch (dashError) {
+          window.clearTimeout(dashFetchTimer)
+          dashFetchTimer = undefined
+          if (cancelled) return
           console.warn('DASH player failed to load:', dashError)
           fail(dashError instanceof Error ? dashError.message : translateRef.current('player.playbackFailed'))
         }
@@ -1081,6 +1178,8 @@ export function VideoPlayer({
       if (source.kind === 'hls' && Hls.isSupported()) {
         hls = new Hls({
           capLevelToPlayerSize: true,
+          backBufferLength: 30,
+          maxMaxBufferLength: 60,
           pLoader: ProxiedPlaylistLoader,
           // A stalled segment through the proxy must error/retry quickly
           // instead of holding the spinner for hls.js's 120s default.
@@ -1109,9 +1208,11 @@ export function VideoPlayer({
         const updateSubtitleTracks = (tracks: MediaPlaylist[]) => {
           const choices = tracks.map((track) => ({ id: track.id, label: track.name || track.lang || String(track.id + 1), lang: track.lang }))
           setSubtitleTracks(choices)
-          if (!subtitlePreferenceAppliedRef.current) {
+          if (!subtitlePreferenceAppliedRef.current && choices.length > 0) {
             subtitlePreferenceAppliedRef.current = true
-            const preferred = choices.find((track) => track.lang === subtitleLanguageRef.current)
+            const preferred = subtitleLanguageRef.current
+              ? choices.find((track) => track.lang === subtitleLanguageRef.current)
+              : undefined
             if (preferred && hls) {
               hls.subtitleDisplay = true
               hls.subtitleTrack = preferred.id
@@ -1185,6 +1286,7 @@ export function VideoPlayer({
         hls.on(Hls.Events.LEVEL_LOADED, (_event, data) => {
           hlsLiveRef.current = data.details.live
           const live = isLiveStream('hls', video.duration, data.details.live)
+          isLiveRef.current = live
           setDuration(live ? 0 : getVodDuration(video.duration, toTimeRanges(video.seekable)))
           setIsLive(live)
         })
@@ -1211,11 +1313,24 @@ export function VideoPlayer({
           if (!data.fatal || cancelled) return
           if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRetries < HLS_RETRY_LIMIT) {
             networkRetries += 1
-            hls?.startLoad(video.currentTime)
+            lastHlsRetryAt = Date.now()
+            const isManifestError =
+              data.details === Hls.ErrorDetails.MANIFEST_LOAD_ERROR
+              || data.details === Hls.ErrorDetails.MANIFEST_LOAD_TIMEOUT
+              || data.details === Hls.ErrorDetails.MANIFEST_PARSING_ERROR
+            if (isManifestError) {
+              hls?.loadSource(url)
+            } else if (hlsLiveRef.current) {
+              hls?.startLoad(-1)
+            } else {
+              hls?.startLoad(video.currentTime)
+            }
             return
           }
           if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRetries < HLS_RETRY_LIMIT) {
             mediaRetries += 1
+            lastHlsRetryAt = Date.now()
+            if (mediaRetries === 2) hls?.swapAudioCodec()
             hls?.recoverMediaError()
             return
           }
@@ -1240,16 +1355,22 @@ export function VideoPlayer({
     return () => {
       cancelled = true
       window.clearInterval(stallTimer)
+      window.clearTimeout(dashFetchTimer)
+      dashAbortController?.abort()
       if (hlsRef.current === hls) hlsRef.current = undefined
       hls?.destroy()
       if (dashRef.current === dash) dashRef.current = undefined
       dash?.destroy()
       if (dashObjectUrl) URL.revokeObjectURL(dashObjectUrl)
-      video.pause()
-      video.removeAttribute('src')
-      video.load()
+      rebuildingRef.current = true
+      try {
+        video.removeAttribute('src')
+        video.load()
+      } finally {
+        rebuildingRef.current = false
+      }
     }
-  }, [localUrl, selectedStream, selectedStreamIndex, sourceRevision, prefsLoaded, positionLoaded, streams, runtime.engine.prefs, episode.id])
+  }, [localUrl, selectedStream, selectedStreamIndex, sourceRevision, prefsLoaded, positionLoaded, selectionReady, streams, runtime.engine.prefs, episode.id])
 
   useEffect(() => {
     window.clearTimeout(hideTimerRef.current)
@@ -1265,64 +1386,42 @@ export function VideoPlayer({
     return () => window.clearTimeout(hideTimerRef.current)
   }, [controlsVisible, paused, buffering, ended, menu, fatalError, locked, controlsFocused, gestureSeekTime])
 
-  useEffect(() => {
-    const active = !paused && !ended && !fatalError
-    setAndroidPlayerPlaying(active)
-    let cancelled = false
+  const playbackActive = !paused && !ended && !fatalError
+  useWakeLock(playbackActive && !hasAndroidPlayerBridge())
 
-    const releaseWakeLock = async () => {
-      const lock = wakeLockRef.current
-      wakeLockRef.current = undefined
-      try {
-        await lock?.release()
-      } catch {
-        // A browser may release the lock before cleanup runs.
-      }
-    }
-    const updateWakeLock = async () => {
-      if (!active || document.visibilityState !== 'visible') {
-        await releaseWakeLock()
-        return
-      }
-      if (!wakeLockRef.current) {
-        const lock = await requestScreenWakeLock()
-        if (cancelled) {
-          try {
-            await lock?.release()
-          } catch {
-            // The lock can already be released as the document is hidden.
-          }
-        } else {
-          wakeLockRef.current = lock
-        }
-      }
-    }
-    void updateWakeLock()
-    const onVisibility = () => void updateWakeLock()
-    document.addEventListener('visibilitychange', onVisibility)
+  useEffect(() => {
+    setAndroidPlayerPlaying(playbackActive)
     return () => {
-      cancelled = true
-      document.removeEventListener('visibilitychange', onVisibility)
-      if (!active) return
-      void releaseWakeLock()
-      setAndroidPlayerPlaying(false)
+      if (playbackActive) setAndroidPlayerPlaying(false)
     }
-  }, [paused, ended, fatalError])
+  }, [playbackActive])
 
   useEffect(() => {
     const root = rootRef.current
     const video = videoRef.current
     if (!root || !video) return
-    const onFullscreenChange = () => setInFullscreen(isPlayerFullscreen(root))
+    setCanUseFullscreen(canUsePlayerFullscreen(root, video))
+    setCanUsePiP(canUsePictureInPicture(video))
+    const onFullscreenChange = () => {
+      const next = isPlayerFullscreen(root, video)
+      setInFullscreen(next)
+      if (!next) unlockPlayerOrientation()
+    }
     const onPictureInPicture = () => setInPictureInPicture(isInPictureInPicture(video))
     document.addEventListener('fullscreenchange', onFullscreenChange)
+    document.addEventListener('webkitfullscreenchange', onFullscreenChange)
+    video.addEventListener('webkitbeginfullscreen', onFullscreenChange)
+    video.addEventListener('webkitendfullscreen', onFullscreenChange)
     video.addEventListener('enterpictureinpicture', onPictureInPicture)
     video.addEventListener('leavepictureinpicture', onPictureInPicture)
     return () => {
       document.removeEventListener('fullscreenchange', onFullscreenChange)
+      document.removeEventListener('webkitfullscreenchange', onFullscreenChange)
+      video.removeEventListener('webkitbeginfullscreen', onFullscreenChange)
+      video.removeEventListener('webkitendfullscreen', onFullscreenChange)
       video.removeEventListener('enterpictureinpicture', onPictureInPicture)
       video.removeEventListener('leavepictureinpicture', onPictureInPicture)
-      if (document.fullscreenElement === root) void exitPlayerFullscreen().catch(() => undefined)
+      if (isPlayerFullscreen(root, video)) void exitPlayerFullscreen(video).catch(() => undefined)
       if (isInPictureInPicture(video)) void exitPictureInPicture().catch(() => undefined)
     }
   }, [])
@@ -1337,8 +1436,14 @@ export function VideoPlayer({
         artwork: artwork ? [{ src: artwork }] : []
       })
     }
-    setMediaSessionHandler('play', () => void videoRef.current?.play())
-    setMediaSessionHandler('pause', () => videoRef.current?.pause())
+    setMediaSessionHandler('play', () => {
+      playIntentRef.current = true
+      void videoRef.current?.play().catch(() => undefined)
+    })
+    setMediaSessionHandler('pause', () => {
+      playIntentRef.current = false
+      videoRef.current?.pause()
+    })
     setMediaSessionHandler('seekbackward', (details) => mediaActionsRef.current?.seekBy(-(details.seekOffset ?? 10)))
     setMediaSessionHandler('seekforward', (details) => mediaActionsRef.current?.seekBy(details.seekOffset ?? 10))
     setMediaSessionHandler('previoustrack', () => mediaActionsRef.current?.previous())
@@ -1376,10 +1481,12 @@ export function VideoPlayer({
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return
       const target = event.target as HTMLElement | null
       const actions = keyboardActionsRef.current
       if (!actions) return
       const key = event.key.toLowerCase()
+      const code = event.code
       if (actions.locked) {
         if (key === 'escape') actions.back()
         return
@@ -1390,47 +1497,56 @@ export function VideoPlayer({
           actions.closeMenu()
         } else if (actions.inFullscreen) {
           event.preventDefault()
-          void exitPlayerFullscreen()
+          void exitPlayerFullscreen(videoRef.current)
         }
         return
       }
-      if (target?.closest('input, select, textarea, button, a, [contenteditable="true"]') || target?.isContentEditable) return
-      if (key === ' ' || key === 'k') {
+      if (actions.menu) return
+      if (
+        target?.closest('input, select, textarea, button, a, [contenteditable="true"], [role="slider"], [role="switch"]')
+        || target?.isContentEditable
+      ) {
+        return
+      }
+      if (code === 'Space' || code === 'KeyK' || key === ' ' || key === 'k') {
         event.preventDefault()
         actions.togglePlayback()
-      } else if (key === 'j') {
+      } else if (code === 'KeyJ' || key === 'j') {
         event.preventDefault()
         actions.seekBy(-10)
-      } else if (key === 'l') {
+      } else if (code === 'KeyL' || key === 'l') {
         event.preventDefault()
         actions.seekBy(10)
-      } else if (key === 'arrowleft') {
+      } else if (code === 'ArrowLeft' || key === 'arrowleft') {
         event.preventDefault()
         actions.seekBy(-5)
-      } else if (key === 'arrowright') {
+      } else if (code === 'ArrowRight' || key === 'arrowright') {
         event.preventDefault()
         actions.seekBy(5)
-      } else if (key === 'arrowup') {
+      } else if (code === 'ArrowUp' || key === 'arrowup') {
         event.preventDefault()
         actions.changeVolume(0.05)
-      } else if (key === 'arrowdown') {
+      } else if (code === 'ArrowDown' || key === 'arrowdown') {
         event.preventDefault()
         actions.changeVolume(-0.05)
-      } else if (key === 'm') {
+      } else if (code === 'KeyM' || key === 'm') {
         event.preventDefault()
         actions.toggleMuted()
-      } else if (key === 'f') {
+      } else if (code === 'KeyF' || key === 'f') {
         event.preventDefault()
         actions.toggleFullscreen()
-      } else if (key === 'p') {
+      } else if (code === 'KeyP' || key === 'p') {
         event.preventDefault()
         actions.togglePictureInPicture()
-      } else if (key === 'c') {
+      } else if (code === 'KeyC' || key === 'c') {
         event.preventDefault()
         actions.toggleCaptions()
-      } else if (/^[0-9]$/.test(key) && actions.duration > 0) {
-        event.preventDefault()
-        actions.seekTo((Number(key) / 10) * actions.duration)
+      } else if (actions.duration > 0) {
+        const digit = /^Digit([0-9])$/.exec(code)?.[1] ?? (/^[0-9]$/.test(key) ? key : undefined)
+        if (digit !== undefined) {
+          event.preventDefault()
+          actions.seekTo((Number(digit) / 10) * actions.duration)
+        }
       }
     }
     window.addEventListener('keydown', onKeyDown)
@@ -1445,7 +1561,6 @@ export function VideoPlayer({
       window.clearTimeout(lockHintTimerRef.current)
       window.clearTimeout(tapTimerRef.current)
       setAndroidPlayerPlaying(false)
-      void wakeLockRef.current?.release().catch(() => undefined)
     }
   }, [])
 
@@ -1453,7 +1568,7 @@ export function VideoPlayer({
     if (locked) return
     window.clearTimeout(hideTimerRef.current)
     setControlsVisible(true)
-    if (!paused && !buffering && !ended && !menu && !fatalError) {
+    if (!paused && !buffering && !ended && !menu && !fatalError && !controlsFocused && gestureSeekTime === undefined) {
       hideTimerRef.current = window.setTimeout(() => setControlsVisible(false), AUTO_HIDE_MS)
     }
   }
@@ -1573,7 +1688,10 @@ export function VideoPlayer({
         return
       }
       resetStallRecoveryHistory()
-      pendingPlaybackRef.current = { time: video?.currentTime ?? currentTime, play: !!video && !video.paused }
+      pendingPlaybackRef.current = {
+        time: pendingPlaybackRef.current?.time ?? (video && video.currentTime > 0 ? video.currentTime : currentTime),
+        play: playIntentRef.current || !!fatalError
+      }
       attemptedStreamsRef.current.clear()
       setSelectedStreamIndex(index)
       setPref('preferredQuality', getStreamLabels(streams)[index] ?? '')
@@ -1607,7 +1725,10 @@ export function VideoPlayer({
         hlsRef.current.subtitleTrack = -1
         hlsRef.current.subtitleDisplay = false
       }
-      for (const track of Array.from(video?.textTracks ?? [])) track.mode = 'disabled'
+      for (const track of Array.from(video?.textTracks ?? [])) {
+        if (track.kind === 'subtitles' || track.kind === 'captions') track.mode = 'disabled'
+      }
+      setPref('subtitleLanguage', '')
       setSelectedSubtitle('off')
       setMenu(undefined)
       return
@@ -1617,7 +1738,11 @@ export function VideoPlayer({
       hlsRef.current.subtitleDisplay = true
       hlsRef.current.subtitleTrack = id
     } else {
-      for (const [index, track] of Array.from(video?.textTracks ?? []).entries()) track.mode = index === id ? 'showing' : 'disabled'
+      for (const [index, track] of Array.from(video?.textTracks ?? []).entries()) {
+        if (track.kind === 'subtitles' || track.kind === 'captions') {
+          track.mode = index === id ? 'showing' : 'disabled'
+        }
+      }
     }
     const selected = subtitleTracks.find((track) => track.id === id)
     if (selected?.lang) setPref('subtitleLanguage', selected.lang)
@@ -1651,7 +1776,10 @@ export function VideoPlayer({
         return
       }
       resetStallRecoveryHistory()
-      pendingPlaybackRef.current = { time: video?.currentTime ?? currentTime, play: !!video && !video.paused }
+      pendingPlaybackRef.current = {
+        time: pendingPlaybackRef.current?.time ?? (video && video.currentTime > 0 ? video.currentTime : currentTime),
+        play: playIntentRef.current || !!fatalError
+      }
       attemptedStreamsRef.current.clear()
       setSelectedStreamIndex(index)
       setPref('preferredAudio', stream.audio?.trim() ?? '')
@@ -1685,10 +1813,11 @@ export function VideoPlayer({
 
   async function toggleFullscreen(): Promise<void> {
     const root = rootRef.current
+    const video = videoRef.current
     if (!root || hasAndroidPlayerBridge()) return
     try {
-      if (isPlayerFullscreen(root)) await exitPlayerFullscreen()
-      else await enterPlayerFullscreen(root)
+      if (isPlayerFullscreen(root, video)) await exitPlayerFullscreen(video)
+      else await enterPlayerFullscreen(root, video, prefs.autoRotate)
     } catch (fullscreenError) {
       console.warn('player fullscreen failed:', fullscreenError)
     }
@@ -1706,20 +1835,28 @@ export function VideoPlayer({
   }
 
   function retry(): void {
-    if (!localUrl && streams.length === 0) {
+    const video = videoRef.current
+    const resumePosition =
+      pendingPlaybackRef.current?.time
+      ?? pendingSeekRef.current?.target
+      ?? (video && video.currentTime > 0 ? video.currentTime : currentTime)
+    resetStallRecoveryHistory()
+    attemptedStreamsRef.current.clear()
+    pendingPlaybackRef.current = { time: resumePosition, play: true }
+    if (!localUrl && (streams.length === 0 || !!fatalError)) {
       setBuffering(true)
       setFatalError(undefined)
-      void onReloadStreams().catch((streamError: unknown) => {
-        console.warn('failed to reload video streams:', streamError)
-        setBuffering(false)
-        setFatalError(t('player.streamLoadFailed'))
-      })
+      void onReloadStreams()
+        .then(() => {
+          setSourceRevision((revision) => revision + 1)
+        })
+        .catch((streamError: unknown) => {
+          console.warn('failed to reload video streams:', streamError)
+          setBuffering(false)
+          setFatalError(t('player.streamLoadFailed'))
+        })
       return
     }
-    const video = videoRef.current
-    resetStallRecoveryHistory()
-    pendingPlaybackRef.current = { time: video?.currentTime ?? currentTime, play: playIntentRef.current }
-    attemptedStreamsRef.current.clear()
     setFatalError(undefined)
     setSourceRevision((revision) => revision + 1)
   }
@@ -1763,7 +1900,11 @@ export function VideoPlayer({
 
   function onUnlockPointerDown(event: React.PointerEvent<HTMLButtonElement>): void {
     event.stopPropagation()
-    event.currentTarget.setPointerCapture(event.pointerId)
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId)
+    } catch {
+      // Synthetic or cancelled pointers may reject pointer capture.
+    }
     unlockRef.current = { pointerId: event.pointerId, startX: event.clientX, startY: event.clientY }
     setUnlockDistance(0)
     setLockHintVisible(true)
@@ -1805,8 +1946,13 @@ export function VideoPlayer({
       showLockedHint()
       return
     }
+    if (gestureRef.current) return
     const bounds = event.currentTarget.getBoundingClientRect()
-    event.currentTarget.setPointerCapture(event.pointerId)
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId)
+    } catch {
+      // Synthetic or cancelled pointers may reject pointer capture.
+    }
     gestureRef.current = {
       pointerId: event.pointerId,
       startX: event.clientX - bounds.left,
@@ -1923,7 +2069,6 @@ export function VideoPlayer({
   const liveTarget = hlsRef.current?.liveSyncPosition ?? seekEnd
   const behindLive = isLive && canSeek && liveTarget - displayTime > 5
   const episodeLabel = formatEpisodeLabel(t, episode, 'episode')
-  const video = videoRef.current
   const controlsState: PlayerControlsState = {
     visible: controlsVisible,
     locked,
@@ -1965,9 +2110,9 @@ export function VideoPlayer({
     nextUnavailableOffline: !!nextEpisode && !nextEpisodePlayable,
     canChooseSource: qualityOptions.length > 0 || audioOptions.length > 1,
     sourceMenu: qualityOptions.length > 0 ? 'quality' : 'audio',
-    canUsePictureInPicture: !!video && canUsePictureInPicture(video),
+    canUsePictureInPicture: canUsePiP,
     inPictureInPicture,
-    canUseFullscreen: !hasAndroidPlayerBridge() && !!rootRef.current?.requestFullscreen,
+    canUseFullscreen,
     inFullscreen,
     resumeTime,
     seekFeedback,
