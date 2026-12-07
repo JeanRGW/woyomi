@@ -54,12 +54,38 @@ describe('StreamSourceSchema', () => {
     expect(StreamSourceSchema.parse({ url: 'https://cdn.test/m.m3u8', kind: 'hls' }).audio).toBeUndefined()
   })
 
-  it('rejects non-http(s) URLs across media/stream schemas', () => {
+  it('rejects non-http(s) URLs across media/stream schemas and allows safe raster data images', () => {
     expect(() => StreamSourceSchema.parse({ url: 'javascript:alert(1)', kind: 'mp4' })).toThrow()
     expect(() => ChapterContentSchema.parse({ type: 'pages', images: ['file:///etc/passwd'] })).toThrow()
     expect(() =>
+      ChapterContentSchema.parse({ type: 'pages', images: ['data:image/svg+xml;base64,PHN2Zz4='] })
+    ).toThrow()
+    expect(
+      ChapterContentSchema.parse({ type: 'pages', images: ['data:image/png;base64,iVBORw0KGgo='] })
+    ).toEqual({ type: 'pages', images: ['data:image/png;base64,iVBORw0KGgo='] })
+    expect(() =>
       MediaSchema.parse({ id: 's/1', title: 'T', type: 'manga', mediaId: '1', sourceId: 's', coverUrl: 'javascript:x' })
     ).toThrow()
+    expect(() =>
+      MediaSchema.parse({
+        id: 's/1',
+        title: 'T',
+        type: 'manga',
+        mediaId: '1',
+        sourceId: 's',
+        coverUrl: 'data:image/svg+xml;base64,PHN2Zz4='
+      })
+    ).toThrow()
+    expect(
+      MediaSchema.parse({
+        id: 's/1',
+        title: 'T',
+        type: 'manga',
+        mediaId: '1',
+        sourceId: 's',
+        coverUrl: 'data:image/webp;base64,UklGRg=='
+      }).coverUrl
+    ).toBe('data:image/webp;base64,UklGRg==')
     expect(
       MediaSchema.parse({ id: 's/1', title: 'T', type: 'manga', mediaId: '1', sourceId: 's', coverUrl: '' }).coverUrl
     ).toBeUndefined()

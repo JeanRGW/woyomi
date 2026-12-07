@@ -293,6 +293,28 @@ function buildStreamResponseHeaders(res: Response, overrideContentType?: string)
   return out
 }
 
+const MULTI_PART_SLDS = new Set(['ac', 'co', 'com', 'edu', 'gob', 'gov', 'mil', 'net', 'nom', 'org'])
+
+function registrableSiteKey(hostname: string): string | undefined {
+  const host = hostname.toLowerCase().replace(/\.+$/, '')
+  if (!host || /^(\d+\.){3}\d+$/.test(host) || host.includes(':')) return undefined
+  const parts = host.split('.')
+  if (parts.length < 2) return undefined
+  const tld = parts[parts.length - 1] ?? ''
+  const sld = parts[parts.length - 2] ?? ''
+  if (parts.length >= 3 && tld.length === 2 && MULTI_PART_SLDS.has(sld)) {
+    return parts.slice(-3).join('.')
+  }
+  return parts.slice(-2).join('.')
+}
+
+function isSameSiteUrl(candidate: URL, reference: URL): boolean {
+  if (candidate.origin === reference.origin) return true
+  const siteA = registrableSiteKey(candidate.hostname)
+  const siteB = registrableSiteKey(reference.hostname)
+  return siteA !== undefined && siteA === siteB
+}
+
 function isHlsResponse(target: URL, contentType: string | null): boolean {
   const mime = contentType?.split(';')[0]?.trim().toLowerCase() ?? ''
   if (mime === 'application/vnd.apple.mpegurl' || mime === 'application/x-mpegurl') return true
@@ -301,7 +323,9 @@ function isHlsResponse(target: URL, contentType: string | null): boolean {
 
 /**
  * Rewrite an HLS playlist server-side so native HLS players (iOS Safari) and
- * multi-CDN streams resolve all variant/segment/key URIs back through `/api/stream`.
+ * same-site multi-CDN streams resolve all variant/segment/key URIs back through
+ * `/api/stream`. Unrelated third-party origins stay direct so caller headers
+ * (e.g. Cookie/Referer) are never forwarded to foreign domains.
  */
 function rewriteServerHlsPlaylist(
   playlist: string,
@@ -309,18 +333,23 @@ function rewriteServerHlsPlaylist(
   headersJson: string | undefined,
   token: string | undefined
 ): string {
+  let reference: URL
+  try {
+    reference = new URL(targetUrl)
+  } catch {
+    return playlist
+  }
   const wrap = (uri: string): string => {
-    let absolute = uri
-    if (!/^[a-z][a-z0-9+.-]*:/i.test(uri)) {
-      try {
-        absolute = new URL(uri, targetUrl).toString()
-      } catch {
-        return uri
-      }
+    let resolved: URL
+    try {
+      resolved = /^[a-z][a-z0-9+.-]*:/i.test(uri) ? new URL(uri) : new URL(uri, reference)
+    } catch {
+      return uri
     }
-    if (!/^https?:\/\//i.test(absolute)) return uri
+    if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') return uri
+    if (!isSameSiteUrl(resolved, reference)) return uri
     const params = new URLSearchParams()
-    params.set('url', absolute)
+    params.set('url', resolved.toString())
     if (headersJson) params.set('headers', headersJson)
     if (token) params.set('token', token)
     return `/api/stream?${params.toString()}`
@@ -663,12 +692,20 @@ app.get('/api/stream', async (c) => {
     return c.body(null, res.status as never, buildStreamResponseHeaders(res))
   }
 
-  // Rewrite HLS playlists server-side so native HLS (iOS Safari) and multi-CDN
-  // segments resolve through `/api/stream` with the same headers/token.
-  if (res.status === 200 && isHlsResponse(parsedTarget, res.headers.get('content-type'))) {
+  // Rewrite HLS playlists server-side so native HLS (iOS Safari) and same-site
+  // multi-CDN segments resolve through `/api/stream` with the same headers/token.
+  let finalUrl = parsedTarget
+  if (res.url) {
+    try {
+      finalUrl = new URL(res.url)
+    } catch {
+      /* keep parsedTarget */
+    }
+  }
+  if (res.status === 200 && isHlsResponse(finalUrl, res.headers.get('content-type'))) {
     try {
       const text = await readCappedBody(res)
-      const rewritten = rewriteServerHlsPlaylist(text, target, headersJson, queryToken)
+      const rewritten = rewriteServerHlsPlaylist(text, finalUrl.toString(), headersJson, queryToken)
       const outHeaders = buildStreamResponseHeaders(res, 'application/vnd.apple.mpegurl; charset=utf-8')
       delete outHeaders['content-length']
       return c.body(rewritten, 200, outHeaders)

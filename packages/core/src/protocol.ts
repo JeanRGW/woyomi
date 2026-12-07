@@ -10,8 +10,17 @@ export const HttpUrlSchema = z
   .url()
   .refine((u) => /^https?:\/\//i.test(u), { message: 'must use http or https' })
 
-const OptionalHttpUrlSchema = z
-  .union([HttpUrlSchema, z.literal('')])
+/** Safe raster data:image URIs (SVG excluded to prevent script execution). */
+export const SafeRasterDataImageSchema = z
+  .string()
+  .regex(/^data:image\/(?:png|jpe?g|gif|webp|avif);base64,[A-Za-z0-9+/=]+$/i, {
+    message: 'must be http(s) or raster data:image base64 URL'
+  })
+
+const ImageUrlSchema = z.union([HttpUrlSchema, SafeRasterDataImageSchema])
+
+const OptionalImageUrlSchema = z
+  .union([ImageUrlSchema, z.literal('')])
   .transform((value) => (value === '' ? undefined : value))
   .optional()
 
@@ -21,7 +30,7 @@ export const MediaSchema = z.object({
   altTitles: z.array(z.string()).optional(),
   type: MediaTypeSchema,
   status: MediaStatusSchema.optional(),
-  coverUrl: OptionalHttpUrlSchema,
+  coverUrl: OptionalImageUrlSchema,
   coverHeaders: z.record(z.string()).optional(),
   synopsis: z.string().optional(),
   tags: z.array(z.string()).optional(),
@@ -35,13 +44,13 @@ export const EpisodeSchema = z.object({
   season: z.number().optional(),
   title: z.string().optional(),
   publishedAt: z.string().optional(),
-  imageUrl: OptionalHttpUrlSchema,
+  imageUrl: OptionalImageUrlSchema,
   lang: z.string().optional(),
   mediaId: z.string()
 })
 
 export const ChapterContentSchema = z.discriminatedUnion('type', [
-  z.object({ type: z.literal('pages'), images: z.array(HttpUrlSchema), headers: z.record(z.string()).optional() }),
+  z.object({ type: z.literal('pages'), images: z.array(ImageUrlSchema), headers: z.record(z.string()).optional() }),
   z.object({ type: z.literal('text'), html: z.string() })
 ])
 

@@ -547,7 +547,7 @@ describe('stream proxy (/api/stream)', () => {
     expect(svgRes.headers.get('content-encoding')).toBeNull()
     expect(svgRes.headers.get('content-length')).toBeNull()
 
-    const m3u8 = '#EXTM3U\n#EXT-X-MAP:URI="init.mp4"\nseg1.ts\nhttps://cdn2.example/seg2.ts\n'
+    const m3u8 = '#EXTM3U\n#EXT-X-MAP:URI="init.mp4"\nseg1.ts\nhttps://cdn2.v.example/seg2.ts\nhttps://other-origin.test/seg3.ts\n'
     ;(globalThis.fetch as Mock).mockResolvedValueOnce(
       new Response(m3u8, { status: 200, headers: { 'content-type': 'application/vnd.apple.mpegurl' } })
     )
@@ -555,7 +555,20 @@ describe('stream proxy (/api/stream)', () => {
     const rewritten = await hlsRes.text()
     expect(rewritten).toContain('/api/stream?url=https%3A%2F%2Fv.example%2Fdir%2Finit.mp4')
     expect(rewritten).toContain('/api/stream?url=https%3A%2F%2Fv.example%2Fdir%2Fseg1.ts')
-    expect(rewritten).toContain('/api/stream?url=https%3A%2F%2Fcdn2.example%2Fseg2.ts')
+    expect(rewritten).toContain('/api/stream?url=https%3A%2F%2Fcdn2.v.example%2Fseg2.ts')
+    expect(rewritten).toContain('https://other-origin.test/seg3.ts')
+    expect(rewritten).not.toContain('other-origin.test%2Fseg3.ts')
+
+    // Redirected playlist resolves relative URIs against the final redirected URL
+    const redirectedM3u8 = '#EXTM3U\nseg_redir.ts\n'
+    const redirResponse = new Response(redirectedM3u8, {
+      status: 200,
+      headers: { 'content-type': 'application/octet-stream' }
+    })
+    Object.defineProperty(redirResponse, 'url', { value: 'https://cdn.v.example/sub/final.m3u8' })
+    ;(globalThis.fetch as Mock).mockResolvedValueOnce(redirResponse)
+    const redirRes = await server.request('/api/stream?url=https://v.example/playlist')
+    expect(await redirRes.text()).toContain('/api/stream?url=https%3A%2F%2Fcdn.v.example%2Fsub%2Fseg_redir.ts')
   })
 
   it('passes the token via query', async () => {
