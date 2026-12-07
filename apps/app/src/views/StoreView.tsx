@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { fetchRepoIndex, isNewerVersion, type RepoPlugin } from '../provider'
 import type { AppRuntime } from '../runtime'
 import { createFetchProvider } from '../runtime'
@@ -14,6 +14,27 @@ import { Icon } from '../icons'
 const DEFAULT_REPOS: string[] = []
 const MEDIA_TYPES: MediaType[] = ['manga', 'anime', 'novel', 'movie', 'series']
 
+function PluginIcon({ iconUrl }: { iconUrl?: string }) {
+  const [failed, setFailed] = useState(false)
+  useEffect(() => setFailed(false), [iconUrl])
+  if (iconUrl && !failed) {
+    return (
+      <img
+        className="size-12 shrink-0 rounded-xl object-cover ring-1 ring-white/5"
+        src={iconUrl}
+        alt=""
+        loading="lazy"
+        onError={() => setFailed(true)}
+      />
+    )
+  }
+  return (
+    <div className="grid size-12 shrink-0 place-items-center rounded-xl bg-surface-2 text-muted">
+      <Icon name="plugins" size={20} />
+    </div>
+  )
+}
+
 export function StoreView({ runtime }: { runtime: AppRuntime }) {
   const t = useT()
   const { showToast } = useToast()
@@ -23,44 +44,64 @@ export function StoreView({ runtime }: { runtime: AppRuntime }) {
   const [langFilter, setLangFilter] = useState('all')
   const [typeFilter, setTypeFilter] = useState<MediaType | 'all'>('all')
   const [plugins, setPlugins] = useState<RepoPlugin[]>([])
+  const [installRevision, setInstallRevision] = useState(0)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [message, setMessage] = useState('')
+  const refreshSeqRef = useRef(0)
 
-  const provider = createFetchProvider()
+  const provider = useMemo(() => createFetchProvider(), [])
 
   useEffect(() => {
-    refresh()
+    void refresh()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [repos])
+
+  useEffect(() => {
+    return () => {
+      refreshSeqRef.current += 1
+    }
+  }, [])
 
   // Hydrate persisted repository URLs once on mount.
   useEffect(() => {
     let mounted = true
-    void runtime.getPluginRepos().then((r) => {
-      if (mounted) setRepos(r)
-    })
+    void runtime
+      .getPluginRepos()
+      .then((r) => {
+        if (mounted) setRepos(r)
+      })
+      .catch(() => undefined)
     return () => {
       mounted = false
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  }, [runtime])
 
   async function refresh() {
+    const seq = ++refreshSeqRef.current
     setBusy(true)
     setError('')
-    const all: RepoPlugin[] = []
+    const byId = new Map<string, RepoPlugin>()
     const failures: string[] = []
     for (const repo of repos) {
       const r = repo.trim()
       if (!r) continue
       try {
-        all.push(...(await fetchRepoIndex(provider, r)))
+        const fetched = await fetchRepoIndex(provider, r)
+        if (refreshSeqRef.current !== seq) return
+        for (const plugin of fetched) {
+          const existing = byId.get(plugin.id)
+          if (!existing || isNewerVersion(plugin.version, existing.version)) {
+            byId.set(plugin.id, plugin)
+          }
+        }
       } catch (e) {
+        if (refreshSeqRef.current !== seq) return
         failures.push(`${r}: ${e instanceof Error ? e.message : String(e)}`)
       }
     }
-    setPlugins(all)
+    if (refreshSeqRef.current !== seq) return
+    setPlugins(Array.from(byId.values()))
     if (failures.length > 0) setError(failures.join('; '))
     setBusy(false)
   }
@@ -71,6 +112,7 @@ export function StoreView({ runtime }: { runtime: AppRuntime }) {
     setMessage('')
     try {
       await runtime.installExternal({ id: p.id, version: p.version, url: p.url, sha256: p.sha256, manifestUrl: p.manifestUrl })
+      setInstallRevision((rev) => rev + 1)
       setMessage(t('store.installedMessage', { name: p.name, version: p.version }))
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
@@ -98,22 +140,27 @@ export function StoreView({ runtime }: { runtime: AppRuntime }) {
   const mediaTypeLabel = (mt: string) => (mt in MEDIA_TYPE_KEY ? t(MEDIA_TYPE_KEY[mt as MediaType]) : mt)
 
   const updatablePlugins = useMemo(() => {
+    void installRevision
     return plugins.filter((p) => {
       const installedVer = runtime.installed.get(p.id)
       return !!installedVer && isNewerVersion(p.version, installedVer)
     })
-  }, [plugins, runtime.installed])
+  }, [plugins, runtime.installed, installRevision])
 
   async function updateAll() {
     if (updatablePlugins.length === 0 || busy) return
     setBusy(true)
     setError('')
+    let updatedCount = 0
     try {
       for (const p of updatablePlugins) {
         await runtime.installExternal({ id: p.id, version: p.version, url: p.url, sha256: p.sha256, manifestUrl: p.manifestUrl })
+        updatedCount += 1
       }
-      showToast(t('store.updatedAllToast', { count: updatablePlugins.length }), { tone: 'ok', icon: 'check' })
+      setInstallRevision((rev) => rev + 1)
+      showToast(t('store.updatedAllToast', { count: updatedCount }), { tone: 'ok', icon: 'check' })
     } catch (e) {
+      if (updatedCount > 0) setInstallRevision((rev) => rev + 1)
       setError(e instanceof Error ? e.message : String(e))
     } finally {
       setBusy(false)
@@ -141,8 +188,9 @@ export function StoreView({ runtime }: { runtime: AppRuntime }) {
     <button
       key={code}
       type="button"
+      aria-pressed={active}
       onClick={() => setLangFilter(active ? 'all' : code)}
-      className={`inline-flex cursor-pointer rounded-full border px-3 py-1 text-xs font-semibold transition-colors ${
+      className={`inline-flex min-h-8 cursor-pointer items-center rounded-full border px-3 py-1 text-xs font-semibold transition-colors ${
         active ? 'border-transparent bg-accent text-white' : 'border-line bg-surface text-muted hover:bg-surface-2 hover:text-fg'
       }`}
     >
@@ -154,8 +202,9 @@ export function StoreView({ runtime }: { runtime: AppRuntime }) {
     <button
       key={type}
       type="button"
+      aria-pressed={active}
       onClick={() => setTypeFilter(type)}
-      className={`inline-flex cursor-pointer rounded-full border px-3 py-1 text-xs font-semibold capitalize transition-colors ${
+      className={`inline-flex min-h-8 cursor-pointer items-center rounded-full border px-3 py-1 text-xs font-semibold capitalize transition-colors ${
         active ? 'border-transparent bg-accent text-white' : 'border-line bg-surface text-muted hover:bg-surface-2 hover:text-fg'
       }`}
     >
@@ -172,11 +221,22 @@ export function StoreView({ runtime }: { runtime: AppRuntime }) {
         </Btn>
       </PageHeader>
 
-      <div className="flex gap-2">
-        <TextInput placeholder={t('store.addRepoPlaceholder')} value={repoInput} onChange={(e) => setRepoInput(e.target.value)} />
+      <form
+        className="flex gap-2"
+        onSubmit={(e) => {
+          e.preventDefault()
+          addRepo()
+        }}
+      >
+        <TextInput
+          type="url"
+          placeholder={t('store.addRepoPlaceholder')}
+          value={repoInput}
+          onChange={(e) => setRepoInput(e.target.value)}
+        />
         <Btn
+          type="submit"
           variant="primary"
-          onClick={addRepo}
           aria-label={t('store.addRepo')}
           title={t('store.addRepo')}
           className="shrink-0"
@@ -184,15 +244,16 @@ export function StoreView({ runtime }: { runtime: AppRuntime }) {
           <Icon name="plus" size={16} />
           <span className="hidden sm:inline">{t('store.addRepo')}</span>
         </Btn>
-      </div>
+      </form>
       <div className="mt-3 flex flex-wrap gap-2">
         {repos.map((r) => (
-          <span key={r} className="inline-flex items-center gap-1.5 rounded-full border border-line bg-surface py-1.5 pl-3.5 pr-1.5 text-xs font-medium text-muted">
-            {r}
+          <span key={r} className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-line bg-surface py-1.5 pl-3.5 pr-1.5 text-xs font-medium text-muted">
+            <span className="min-w-0 truncate">{r}</span>
             <button
+              type="button"
               onClick={() => removeRepo(r)}
               aria-label={t('store.removeRepo', { url: r })}
-              className="grid size-6 cursor-pointer place-items-center rounded-full text-faint transition-colors hover:bg-danger-soft hover:text-danger"
+              className="touch-target grid size-6 shrink-0 cursor-pointer place-items-center rounded-full text-faint transition-colors hover:bg-danger-soft hover:text-danger"
             >
               <Icon name="x" size={13} />
             </button>
@@ -207,14 +268,14 @@ export function StoreView({ runtime }: { runtime: AppRuntime }) {
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder={t('store.searchPlaceholder')}
-            className="min-h-10 pl-10 pr-9"
+            className="min-h-10 w-full pl-10 pr-9"
           />
           {searchQuery && (
             <button
               type="button"
               onClick={() => setSearchQuery('')}
               aria-label={t('common.close')}
-              className="absolute right-3 top-1/2 grid size-5 -translate-y-1/2 cursor-pointer place-items-center rounded-full text-muted hover:bg-surface-3 hover:text-fg"
+              className="touch-target absolute right-2 top-1/2 grid size-6 -translate-y-1/2 cursor-pointer place-items-center rounded-full text-muted hover:bg-surface-3 hover:text-fg"
             >
               <Icon name="clear" size={14} />
             </button>
@@ -247,7 +308,7 @@ export function StoreView({ runtime }: { runtime: AppRuntime }) {
             </div>
           )}
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs font-bold uppercase tracking-wider text-muted">{t('library.sort')}:</span>
+            <span className="text-xs font-bold uppercase tracking-wider text-muted">{t('store.type')}:</span>
             {typeChip('all', typeFilter === 'all', t('store.allTypes'))}
             {MEDIA_TYPES.map((type) => typeChip(type, typeFilter === type, mediaTypeLabel(type)))}
           </div>
@@ -268,14 +329,8 @@ export function StoreView({ runtime }: { runtime: AppRuntime }) {
             const installedVer = runtime.installed.get(p.id)
             const updateAvailable = !!installedVer && isNewerVersion(p.version, installedVer)
             return (
-              <div key={p.id} className="flex items-center gap-3 rounded-2xl border border-line-soft bg-surface p-3 transition-colors hover:border-line">
-                {p.iconUrl ? (
-                  <img className="size-12 shrink-0 rounded-xl object-cover ring-1 ring-white/5" src={p.iconUrl} alt="" />
-                ) : (
-                  <div className="grid size-12 shrink-0 place-items-center rounded-xl bg-surface-2 text-muted">
-                    <Icon name="plugins" size={20} />
-                  </div>
-                )}
+              <div key={p.id} className="flex flex-wrap items-center gap-3 rounded-2xl border border-line-soft bg-surface p-3 transition-colors hover:border-line sm:flex-nowrap">
+                <PluginIcon iconUrl={p.iconUrl} />
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-baseline gap-x-2">
                     <strong className="text-sm font-bold">{p.name}</strong>
@@ -291,7 +346,7 @@ export function StoreView({ runtime }: { runtime: AppRuntime }) {
                   {p.description && <div className="mt-0.5 line-clamp-2 text-xs text-muted">{p.description}</div>}
                 </div>
                 {installedVer ? (
-                  <Btn variant="outline" disabled={!updateAvailable} className="shrink-0" onClick={() => install(p)}>
+                  <Btn variant="outline" disabled={!updateAvailable || busy} className="ml-auto shrink-0" onClick={() => install(p)}>
                     {!updateAvailable ? (
                       <>
                         <Icon name="check" size={15} />
@@ -302,7 +357,7 @@ export function StoreView({ runtime }: { runtime: AppRuntime }) {
                     )}
                   </Btn>
                 ) : (
-                  <Btn variant="primary" onClick={() => install(p)} disabled={busy} className="shrink-0">
+                  <Btn variant="primary" onClick={() => install(p)} disabled={busy} className="ml-auto shrink-0">
                     <Icon name="download" size={15} />
                     {t('store.install')}
                   </Btn>

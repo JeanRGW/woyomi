@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { isVideoType } from '@woyomi/core'
 import { navigate } from '../App'
-import { Btn, DownloadRowSkeleton, EmptyState, Page, PageHeader } from '../components'
+import { Banner, Btn, DownloadRowSkeleton, EmptyState, Page, PageHeader } from '../components'
 import type { DownloadRecord, DownloadState } from '../downloads'
 import { Icon } from '../icons'
 import { formatEpisodeLabel } from '../format'
@@ -18,16 +18,29 @@ const stateKeys: Record<DownloadState, MessageKey> = {
 }
 
 const byteUnits = ['byte', 'kilobyte', 'megabyte', 'gigabyte', 'terabyte'] as const
+const byteShortFallback = ['B', 'KB', 'MB', 'GB', 'TB'] as const
+const byteFormatters = new Map<string, Intl.NumberFormat>()
 
 function formatBytes(value: number, locale: string): string {
   const bytes = Number.isFinite(value) && value > 0 ? value : 0
   const unitIndex = bytes === 0 ? 0 : Math.min(Math.floor(Math.log10(bytes) / 3), byteUnits.length - 1)
-  return new Intl.NumberFormat(locale, {
-    maximumFractionDigits: unitIndex === 0 ? 0 : 1,
-    style: 'unit',
-    unit: byteUnits[unitIndex],
-    unitDisplay: 'short'
-  }).format(bytes / 1000 ** unitIndex)
+  const scaled = bytes / 1000 ** unitIndex
+  const cacheKey = `${locale}:${unitIndex}`
+  try {
+    let formatter = byteFormatters.get(cacheKey)
+    if (!formatter) {
+      formatter = new Intl.NumberFormat(locale, {
+        maximumFractionDigits: unitIndex === 0 ? 0 : 1,
+        style: 'unit',
+        unit: byteUnits[unitIndex],
+        unitDisplay: 'short'
+      })
+      byteFormatters.set(cacheKey, formatter)
+    }
+    return formatter.format(scaled)
+  } catch {
+    return `${unitIndex === 0 ? Math.round(scaled) : scaled.toFixed(1)} ${byteShortFallback[unitIndex]}`
+  }
 }
 
 function downloadProgress(record: DownloadRecord): number {
@@ -49,18 +62,29 @@ export function DownloadsView({ runtime }: { runtime: AppRuntime }) {
   const manager = runtime.downloads
   const [records, setRecords] = useState<DownloadRecord[]>([])
   const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const seqRef = useRef(0)
 
   const refresh = useCallback(async () => {
+    const seq = ++seqRef.current
+    setError('')
     try {
-      setRecords(manager ? await manager.list() : [])
+      const list = manager ? await manager.list() : []
+      if (seqRef.current === seq) setRecords(list)
+    } catch (e) {
+      if (seqRef.current === seq) setError(e instanceof Error ? e.message : String(e))
     } finally {
-      setLoading(false)
+      if (seqRef.current === seq) setLoading(false)
     }
   }, [manager])
 
   useEffect(() => {
     void refresh()
-    return manager?.subscribe(() => void refresh())
+    const unsubscribe = manager?.subscribe(() => void refresh())
+    return () => {
+      seqRef.current += 1
+      unsubscribe?.()
+    }
   }, [manager, refresh])
 
   return (
@@ -72,7 +96,11 @@ export function DownloadsView({ runtime }: { runtime: AppRuntime }) {
         </Btn>
       </PageHeader>
 
-      {loading && records.length === 0 ? (
+      {error && <Banner tone="error">{error}</Banner>}
+
+      {!manager ? (
+        <EmptyState icon="download" title={t('downloads.webUnavailableTitle')} hint={t('downloads.webUnavailableHint')} />
+      ) : loading && records.length === 0 ? (
         <DownloadRowSkeleton count={3} />
       ) : records.length === 0 ? (
         <EmptyState icon="download" title={t('downloads.emptyTitle')} hint={t('downloads.emptyHint')} />
@@ -101,8 +129,11 @@ export function DownloadsView({ runtime }: { runtime: AppRuntime }) {
                   <div className="mt-0.5 flex flex-wrap gap-x-3 gap-y-0.5 text-xs font-medium text-muted">
                     <span>{episodeLabel}</span>
                     {record.quality && <span>{t('downloads.quality', { quality: record.quality })}</span>}
-                    <span>{t(stateKeys[record.state])}</span>
+                    <span className={record.state === 'failed' ? 'text-danger' : undefined}>{t(stateKeys[record.state])}</span>
                   </div>
+                  {record.state === 'failed' && record.error && (
+                    <p className="mt-1 line-clamp-2 text-xs text-danger">{record.error}</p>
+                  )}
                   <div className="mt-2 flex items-center gap-2">
                     <div
                       className="h-1.5 min-w-16 flex-1 overflow-hidden rounded-full bg-surface-3"

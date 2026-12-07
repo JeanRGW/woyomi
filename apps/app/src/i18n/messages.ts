@@ -8,6 +8,7 @@ import { pt } from './pt'
  */
 const en = {
     // navigation
+    'nav.main': 'Main navigation',
     'nav.browse': 'Browse',
     'nav.library': 'Library',
     'nav.history': 'History',
@@ -16,6 +17,7 @@ const en = {
 
     // shared
     'common.back': 'Back',
+    'common.goToLibrary': 'Go to library',
     'common.loading': 'Loading…',
     'common.loadingEngine': 'Loading engine…',
     'common.loadingChapter': 'Loading chapter…',
@@ -72,6 +74,8 @@ const en = {
     'browse.searching': 'Searching…',
     'browse.searchEmptyTitle': 'Search every source at once',
     'browse.searchEmptyHint': 'Results are grouped per source. Pick a single source for paged results.',
+    'browse.noResultsTitle': 'No results found',
+    'browse.noResultsHint': 'Try a different search query or source.',
     'browse.homeEmptyTitle': 'Your home is empty',
     'browse.homeEmptyHint': 'Pin a source below and its sections will land here.',
     'browse.noHomeSources': 'No sources expose a homepage.',
@@ -98,6 +102,8 @@ const en = {
     'downloads.title': 'Downloads',
     'downloads.emptyTitle': 'Nothing downloaded yet',
     'downloads.emptyHint': 'Download a chapter or episode from its title page for offline access.',
+    'downloads.webUnavailableTitle': 'Downloads require the desktop or mobile app',
+    'downloads.webUnavailableHint': 'Offline downloads are not available in the browser build.',
     'downloads.stateQueued': 'Queued',
     'downloads.stateDownloading': 'Downloading',
     'downloads.stateComplete': 'Downloaded',
@@ -138,6 +144,7 @@ const en = {
     'media.markAllSeen': 'Mark all seen',
     'media.markAllUnseen': 'Mark all unseen',
     'media.offlineSnapshot': 'Showing saved copy',
+    'media.showMoreEpisodes': 'Show more ({count} remaining)',
 
     // history
     'history.emptyTitle': 'Nothing watched or read yet',
@@ -160,11 +167,13 @@ const en = {
     'store.removeRepo': 'Remove repo {url}',
     'store.available': 'Available',
     'store.language': 'Language',
+    'store.type': 'Type',
     'store.allLanguages': 'All',
     'store.allTypes': 'All types',
     'store.searchPlaceholder': 'Search plugins…',
     'store.updateAll': 'Update all ({count})',
     'store.updatedAllToast': 'Updated {count} plugins',
+    'store.updatedAllToast.one': 'Updated {count} plugin',
     'store.emptyTitle': 'No plugins found',
     'store.emptyHint': 'Add a plugin repository URL above to discover installable sources.',
     'store.noMatchesTitle': 'No matching plugins',
@@ -177,6 +186,9 @@ const en = {
 
     // settings
     'settings.plugins': 'Plugins',
+    'settings.noPlugins': 'No plugins installed yet. Add one from the Plugins tab.',
+    'plugin.origin.bundled': 'bundled',
+    'plugin.origin.external': 'external',
     'settings.serverPlaceholder': 'https://your-server.example',
     'settings.uninstall': 'Uninstall',
     'settings.enable': 'Enable {name}',
@@ -212,6 +224,8 @@ const en = {
     'settings.data': 'Data',
     'settings.exportLibrary': 'Export library',
     'settings.importLibrary': 'Import library',
+    'settings.importSuccess': 'Library imported',
+    'settings.importError': 'Import failed: {error}',
     'settings.enterServerUrl': 'Enter a server URL first',
     'settings.enterServerAndUser': 'Enter a server URL and user first',
     'settings.language': 'Language',
@@ -353,21 +367,37 @@ export type MessageKey = keyof typeof en
 /** The shape a locale catalog must satisfy (used by future locale files). */
 export type Messages = Record<MessageKey, string>
 
+const numberFormatCache = new Map<LocaleId, Intl.NumberFormat>()
+
+function getNumberFormatter(locale: LocaleId): Intl.NumberFormat {
+  let formatter = numberFormatCache.get(locale)
+  if (!formatter) {
+    formatter = new Intl.NumberFormat(locale)
+    numberFormatCache.set(locale, formatter)
+  }
+  return formatter
+}
+
 /** Looks up a message, falling back to English for missing locale/key. */
 export function translate(locale: LocaleId, key: MessageKey, params?: Record<string, string | number>): string {
   const table = messages[locale] ?? messages.en
-  let text: string = table[key]
+  let text: string = table[key] ?? messages.en[key] ?? key
   // Plural: the base key is the "other" form; `key.one` overrides for count === 1.
   if (params?.count === 1) {
     const oneKey = `${key}.one` as MessageKey
-    if (oneKey in table) text = table[oneKey]
+    const oneText = (oneKey in table ? table[oneKey] : undefined) ?? (oneKey in messages.en ? messages.en[oneKey] : undefined)
+    if (oneText !== undefined) text = oneText
   }
   if (params) {
     // Numbers use the locale's formatting (e.g. pt-BR "1.000", not "1000").
-    const formatNumber = new Intl.NumberFormat(locale)
-    for (const [name, value] of Object.entries(params)) {
-      text = text.replaceAll(`{${name}}`, typeof value === 'number' ? formatNumber.format(value) : value)
-    }
+    // Single-pass replacement prevents user values containing `{other}` from re-interpolating.
+    const formatNumber = getNumberFormatter(locale)
+    text = text.replace(/\{(\w+)\}/g, (match, name: string) => {
+      if (!Object.prototype.hasOwnProperty.call(params, name)) return match
+      const value = params[name]
+      if (value === undefined) return match
+      return typeof value === 'number' ? formatNumber.format(value) : value
+    })
   }
   return text
 }

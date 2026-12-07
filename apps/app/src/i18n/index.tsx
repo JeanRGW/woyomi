@@ -6,8 +6,14 @@ const DEFAULT_LOCALE: LocaleId = 'en'
 
 /** Best-effort locale from the OS/browser; falls back to English until a matching catalog exists. */
 function detectLocale(): LocaleId {
-  const base = (typeof navigator !== 'undefined' ? navigator.language : '').split('-')[0] ?? ''
-  return (Object.keys(messages) as string[]).includes(base) ? (base as LocaleId) : DEFAULT_LOCALE
+  if (typeof navigator === 'undefined') return DEFAULT_LOCALE
+  const supported = Object.keys(messages) as string[]
+  const candidates = navigator.languages?.length ? navigator.languages : [navigator.language]
+  for (const tag of candidates) {
+    const base = (tag ?? '').toLowerCase().split(/[-_]/)[0] ?? ''
+    if (supported.includes(base)) return base as LocaleId
+  }
+  return DEFAULT_LOCALE
 }
 
 export type T = (key: MessageKey, params?: Record<string, string | number>) => string

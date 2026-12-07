@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { AppRuntime } from '../runtime'
 import { isTauri } from '../runtime'
 import { navigate } from '../App'
 import { useI18n } from '../i18n'
+import { useToast } from '../toast'
 import { localeNameKey, messages, type LocaleId } from '../i18n/messages'
 import { Btn, Page, SectionHeading, SelectInput, TextInput, Toggle } from '../components'
 import { Icon } from '../icons'
@@ -11,6 +12,7 @@ import { pullSync, pushSync, syncConfigured, type SyncConfig } from '../sync'
 
 export function SettingsView({ runtime }: { runtime: AppRuntime }) {
   const { t, locale, setLocale } = useI18n()
+  const { showToast } = useToast()
   const [plugins, setPlugins] = useState(runtime.registry.list())
   const [proxyUrlInput, setProxyUrlInput] = useState('')
   const [proxyToken, setProxyToken] = useState('')
@@ -22,37 +24,75 @@ export function SettingsView({ runtime }: { runtime: AppRuntime }) {
   const [syncStatus, setSyncStatus] = useState<'idle' | 'running' | 'ok' | 'failed'>('idle')
   const [syncError, setSyncError] = useState('')
   const [syncSaved, setSyncSaved] = useState(false)
+  const proxySavedTimerRef = useRef<number>()
+  const syncSavedTimerRef = useRef<number>()
 
   const refresh = useCallback(() => setPlugins(runtime.registry.list()), [runtime])
   useEffect(() => {
+    let cancelled = false
     refresh()
-    runtime.getScrapeConfig().then((cfg) => {
-      setProxyUrlInput(cfg.url)
-      setProxyToken(cfg.token)
-    })
-    runtime.getSyncConfig().then(setSyncConfig)
-    runtime.getAutoSyncEnabled().then(setAutoSyncEnabledState)
+    runtime
+      .getScrapeConfig()
+      .then((cfg) => {
+        if (cancelled) return
+        setProxyUrlInput(cfg.url)
+        setProxyToken(cfg.token)
+      })
+      .catch(() => undefined)
+    runtime
+      .getSyncConfig()
+      .then((cfg) => {
+        if (!cancelled) setSyncConfig(cfg)
+      })
+      .catch(() => undefined)
+    runtime
+      .getAutoSyncEnabled()
+      .then((enabled) => {
+        if (!cancelled) setAutoSyncEnabledState(enabled)
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+      window.clearTimeout(proxySavedTimerRef.current)
+      window.clearTimeout(syncSavedTimerRef.current)
+    }
   }, [refresh, runtime])
 
   async function exportJson() {
-    const json = await runtime.store.exportJson()
-    const blob = new Blob([json], { type: 'application/json' })
-    const a = document.createElement('a')
-    a.href = URL.createObjectURL(blob)
-    a.download = 'woyomi-library.json'
-    a.click()
-    URL.revokeObjectURL(a.href)
+    try {
+      const json = await runtime.store.exportJson()
+      const blob = new Blob([json], { type: 'application/json' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = 'woyomi-library.json'
+      a.click()
+      window.setTimeout(() => URL.revokeObjectURL(url), 10_000)
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : String(e), { tone: 'error' })
+    }
   }
 
   async function importJson(file: File) {
-    await runtime.store.importJson(await file.text())
+    try {
+      await runtime.store.importJson(await file.text())
+      showToast(t('settings.importSuccess'), { tone: 'ok', icon: 'check' })
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e)
+      showToast(t('settings.importError', { error: message }), { tone: 'error', duration: 6000 })
+    }
   }
 
   async function saveProxy() {
-    await runtime.setScrapeConfig({ url: proxyUrlInput.trim(), token: proxyToken.trim() })
-    setProxySaved(true)
-    setProxyStatus('idle')
-    window.setTimeout(() => setProxySaved(false), 2000)
+    try {
+      await runtime.setScrapeConfig({ url: proxyUrlInput.trim(), token: proxyToken.trim() })
+      setProxySaved(true)
+      setProxyStatus('idle')
+      window.clearTimeout(proxySavedTimerRef.current)
+      proxySavedTimerRef.current = window.setTimeout(() => setProxySaved(false), 2000)
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : String(e), { tone: 'error' })
+    }
   }
 
   async function testProxy() {
@@ -70,9 +110,14 @@ export function SettingsView({ runtime }: { runtime: AppRuntime }) {
   }
 
   async function saveSync() {
-    await runtime.setSyncConfig(syncConfig)
-    setSyncSaved(true)
-    window.setTimeout(() => setSyncSaved(false), 2000)
+    try {
+      await runtime.setSyncConfig(syncConfig)
+      setSyncSaved(true)
+      window.clearTimeout(syncSavedTimerRef.current)
+      syncSavedTimerRef.current = window.setTimeout(() => setSyncSaved(false), 2000)
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : String(e), { tone: 'error' })
+    }
   }
 
   async function runSync(op: 'push' | 'pull') {
@@ -120,45 +165,53 @@ export function SettingsView({ runtime }: { runtime: AppRuntime }) {
       </div>
 
       <SectionHeading title={t('settings.plugins')} />
-      <div className="flex flex-col gap-2">
-        {plugins.map((p) => (
-          <div key={p.registration.manifest.id} className="flex items-center gap-3 rounded-2xl border border-line-soft bg-surface p-3.5">
-            <div className="grid size-10 shrink-0 place-items-center rounded-xl bg-surface-2 text-muted">
-              <Icon name="plugins" size={18} />
-            </div>
-            <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-baseline gap-x-2">
-                <strong className="text-sm font-bold">{p.registration.manifest.name}</strong>
-                <span className="text-xs text-faint">
-                  {t('common.version', { version: p.registration.manifest.version })} · {p.origin}
-                </span>
+      {plugins.length === 0 ? (
+        <p className="rounded-2xl border border-dashed border-line px-4 py-4 text-xs text-muted">{t('settings.noPlugins')}</p>
+      ) : (
+        <div className="flex flex-col gap-2">
+          {plugins.map((p) => (
+            <div key={p.registration.manifest.id} className="flex flex-wrap items-center gap-3 rounded-2xl border border-line-soft bg-surface p-3.5 sm:flex-nowrap">
+              <div className="grid size-10 shrink-0 place-items-center rounded-xl bg-surface-2 text-muted">
+                <Icon name="plugins" size={18} />
               </div>
-              {p.registration.manifest.description && <div className="truncate text-xs text-muted">{p.registration.manifest.description}</div>}
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-baseline gap-x-2">
+                  <strong className="text-sm font-bold">{p.registration.manifest.name}</strong>
+                  <span className="text-xs text-faint">
+                    {t('common.version', { version: p.registration.manifest.version })} ·{' '}
+                    {t(p.origin === 'bundled' ? 'plugin.origin.bundled' : 'plugin.origin.external')}
+                  </span>
+                </div>
+                {p.registration.manifest.description && <div className="truncate text-xs text-muted">{p.registration.manifest.description}</div>}
+              </div>
+              <div className="ml-auto flex shrink-0 items-center gap-2">
+                {p.origin === 'external' && (
+                  <Btn
+                    variant="danger"
+                    className="min-h-9 shrink-0 px-3 text-xs"
+                    onClick={() => {
+                      runtime.uninstall(p.registration.manifest.id)
+                      refresh()
+                    }}
+                  >
+                    {t('settings.uninstall')}
+                  </Btn>
+                )}
+                <Toggle
+                  checked={p.enabled}
+                  label={t(p.enabled ? 'settings.disable' : 'settings.enable', { name: p.registration.manifest.name })}
+                  onChange={() => {
+                    void runtime.setPluginEnabled(p.registration.manifest.id, !p.enabled).then(refresh)
+                  }}
+                />
+              </div>
             </div>
-            {p.origin === 'external' && (
-              <Btn
-                variant="danger"
-                className="min-h-9 shrink-0 px-3 text-xs"
-                onClick={() => {
-                  runtime.uninstall(p.registration.manifest.id)
-                  refresh()
-                }}
-              >
-                {t('settings.uninstall')}
-              </Btn>
-            )}
-            <Toggle
-              checked={p.enabled}
-              label={t(p.enabled ? 'settings.disable' : 'settings.enable', { name: p.registration.manifest.name })}
-              onChange={() => {
-                void runtime.setPluginEnabled(p.registration.manifest.id, !p.enabled).then(refresh)
-              }}
-            />
-          </div>
-        ))}
-      </div>
+          ))}
+        </div>
+      )}
 
       <button
+        type="button"
         onClick={() => navigate({ name: 'plugin-settings' })}
         className="mt-3 flex w-full cursor-pointer items-center gap-3 rounded-2xl border border-line-soft bg-surface p-3.5 text-left transition-colors hover:border-accent/50"
       >
@@ -275,10 +328,19 @@ export function SettingsView({ runtime }: { runtime: AppRuntime }) {
           <Icon name="download" size={16} />
           {t('settings.exportLibrary')}
         </Btn>
-        <label className="inline-flex min-h-10 flex-1 cursor-pointer items-center justify-center gap-2 rounded-xl bg-surface-2 px-4 text-sm font-semibold transition-all hover:bg-surface-3 active:scale-[0.97]">
+        <label className="relative inline-flex min-h-10 flex-1 cursor-pointer items-center justify-center gap-2 rounded-xl bg-surface-2 px-4 text-sm font-semibold transition-all focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-accent hover:bg-surface-3 active:scale-[0.97]">
           <Icon name="upload" size={16} />
           {t('settings.importLibrary')}
-          <input type="file" accept="application/json" hidden onChange={(e) => e.target.files?.[0] && importJson(e.target.files[0])} />
+          <input
+            type="file"
+            accept="application/json"
+            className="sr-only"
+            onChange={(e) => {
+              const file = e.target.files?.[0]
+              e.target.value = ''
+              if (file) void importJson(file)
+            }}
+          />
         </label>
       </div>
     </Page>

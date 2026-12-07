@@ -61,6 +61,18 @@ function useNearViewport<T extends HTMLElement>(rootMargin = '800px') {
   return [ref, near] as const
 }
 
+function appendUniqueById<T extends { id: string }>(existing: T[], incoming: T[]): T[] {
+  const seen = new Set(existing.map((item) => item.id))
+  const merged = [...existing]
+  for (const item of incoming) {
+    if (!seen.has(item.id)) {
+      seen.add(item.id)
+      merged.push(item)
+    }
+  }
+  return merged
+}
+
 function Segmented<T extends string>({
   options,
   value,
@@ -75,6 +87,8 @@ function Segmented<T extends string>({
       {options.map((o) => (
         <button
           key={o.value}
+          type="button"
+          aria-pressed={value === o.value}
           onClick={() => onChange(o.value)}
           className={`min-h-8 cursor-pointer rounded-lg px-4 text-[13px] font-bold transition-all ${
             value === o.value ? 'bg-surface text-fg shadow-sm' : 'text-muted hover:text-fg'
@@ -127,7 +141,10 @@ function HomeTab({ runtime, sources }: { runtime: AppRuntime; sources: Source[] 
 
   useEffect(() => {
     let cancelled = false
-    runtime.getLandingSources().then((ids) => !cancelled && setPinned(ids))
+    runtime
+      .getLandingSources()
+      .then((ids) => !cancelled && setPinned(ids))
+      .catch(() => !cancelled && setPinned([]))
     return () => {
       cancelled = true
     }
@@ -197,18 +214,25 @@ function HomeSource({
   queue: SectionQueue
 }) {
   const [sections, setSections] = useState<HomeSection[]>([])
+  const [error, setError] = useState('')
+  const [reloadKey, setReloadKey] = useState(0)
   const t = useT()
 
   useEffect(() => {
     let cancelled = false
+    setError('')
     runtime.engine
       .getHomeSections(source.id)
-      .then((s) => !cancelled && setSections(s))
-      .catch(() => {})
+      .then((s) => {
+        if (!cancelled) setSections(s)
+      })
+      .catch((e) => {
+        if (!cancelled) setError(e instanceof Error ? e.message : String(e))
+      })
     return () => {
       cancelled = true
     }
-  }, [runtime, source.id])
+  }, [runtime, source.id, reloadKey])
 
   return (
     <div className="mb-2">
@@ -219,6 +243,16 @@ function HomeSource({
           {pinned ? t('browse.unpin') : t('browse.pin')}
         </Btn>
       </div>
+      {error && (
+        <Banner tone="error">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span>{error}</span>
+            <Btn variant="ghost" className="min-h-8 px-2.5 text-xs" onClick={() => setReloadKey((k) => k + 1)}>
+              {t('common.retry')}
+            </Btn>
+          </div>
+        </Banner>
+      )}
       {sections.map((sec) => (
         <SectionRail key={sec.id} runtime={runtime} source={source} section={sec} queue={queue} />
       ))}
@@ -241,7 +275,15 @@ function SectionRail({
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [sentinel, sentinelNear] = useNearViewport<HTMLDivElement>()
+  const mountedRef = useRef(true)
   const t = useT()
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   useEffect(() => {
     let cancelled = false
@@ -263,11 +305,12 @@ function SectionRail({
     setError('')
     try {
       const r = await queue(() => runtime.engine.getHomeSection(source.id, section.id, page))
-      setResult((prev) => (prev ? { ...r, items: [...prev.items, ...r.items] } : r))
+      if (!mountedRef.current) return
+      setResult((prev) => (prev ? { ...r, items: appendUniqueById(prev.items, r.items) } : r))
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      if (mountedRef.current) setError(e instanceof Error ? e.message : String(e))
     } finally {
-      setLoading(false)
+      if (mountedRef.current) setLoading(false)
     }
   }
 
@@ -284,6 +327,7 @@ function SectionRail({
             ))}
         {result?.hasNextPage && (
           <button
+            type="button"
             onClick={loadMore}
             disabled={loading}
             className="grid w-[7.5rem] shrink-0 cursor-pointer place-items-center self-start rounded-xl bg-surface-2 text-muted transition-colors hover:bg-surface-3 hover:text-accent disabled:opacity-40 sm:w-32 md:w-36"
@@ -309,11 +353,31 @@ function SearchTab({ runtime, sources }: { runtime: AppRuntime; sources: Source[
   const [allResults, setAllResults] = useState<SourceResults[]>([])
   const [single, setSingle] = useState<SearchResults | null>(null)
   const [loading, setLoading] = useState(false)
+  const [loadingSourceIds, setLoadingSourceIds] = useState<Set<string>>(() => new Set())
+  const [hasSearched, setHasSearched] = useState(false)
   const [error, setError] = useState('')
-  // Bumped on each run + unmount so late callbacks from an older query are dropped.
+  // Bumped on each run + mode switch + unmount so late callbacks from an older query are dropped.
   const reqToken = useRef(0)
 
   useEffect(() => () => void reqToken.current++, [])
+
+  useEffect(() => {
+    if (sources.length === 0) {
+      setSourceId('')
+    } else if (!sources.some((s) => s.id === sourceId)) {
+      setSourceId(sources[0]!.id)
+    }
+  }, [sources, sourceId])
+
+  function changeMode(next: 'all' | 'single') {
+    if (next === mode) return
+    reqToken.current += 1
+    setLoading(false)
+    setLoadingSourceIds(new Set())
+    setError('')
+    setHasSearched(false)
+    setMode(next)
+  }
 
   async function run(page = 1) {
     const q = query.trim()
@@ -321,7 +385,9 @@ function SearchTab({ runtime, sources }: { runtime: AppRuntime; sources: Source[
     if (mode === 'single' && !sourceId) return
     const token = ++reqToken.current
     setLoading(true)
+    setLoadingSourceIds(new Set())
     setError('')
+    setHasSearched(true)
     try {
       if (mode === 'all') {
         if (page === 1) {
@@ -331,13 +397,17 @@ function SearchTab({ runtime, sources }: { runtime: AppRuntime; sources: Source[
         await runtime.engine.searchAll(q, page, (r) => {
           if (reqToken.current !== token) return
           setAllResults((prev) =>
-            prev.map((e) => (e.sourceId === r.sourceId ? { ...e, ...r, items: page > 1 ? [...e.items, ...r.items] : r.items } : e))
+            prev.map((e) =>
+              e.sourceId === r.sourceId
+                ? { ...e, ...r, items: page > 1 ? appendUniqueById(e.items, r.items) : r.items }
+                : e
+            )
           )
         })
       } else {
         const res = await runtime.engine.search(sourceId, q, page)
         if (reqToken.current !== token) return
-        setSingle(page === 1 ? res : (prev) => (prev ? { ...res, items: [...prev.items, ...res.items] } : res))
+        setSingle(page === 1 ? res : (prev) => (prev ? { ...res, items: appendUniqueById(prev.items, res.items) } : res))
       }
     } catch (e) {
       if (reqToken.current === token) setError(e instanceof Error ? e.message : String(e))
@@ -349,22 +419,34 @@ function SearchTab({ runtime, sources }: { runtime: AppRuntime; sources: Source[
   /** Load the next page for one source; in "all" mode each source paginates independently. */
   async function loadMoreSource(r: SourceResults) {
     const q = query.trim()
-    if (!q || !r.hasNextPage) return
-    const token = ++reqToken.current
-    setLoading(true)
+    if (!q || !r.hasNextPage || loadingSourceIds.has(r.sourceId)) return
+    const activeToken = reqToken.current
+    setLoadingSourceIds((prev) => new Set(prev).add(r.sourceId))
     setError('')
     try {
       const res = await runtime.engine.search(r.sourceId, q, (r.page ?? 1) + 1)
-      if (reqToken.current !== token) return
-      setAllResults((prev) => prev.map((e) => (e.sourceId === r.sourceId ? { ...e, ...res, items: [...e.items, ...res.items] } : e)))
+      if (reqToken.current !== activeToken) return
+      setAllResults((prev) =>
+        prev.map((e) => (e.sourceId === r.sourceId ? { ...e, ...res, items: appendUniqueById(e.items, res.items) } : e))
+      )
     } catch (e) {
-      if (reqToken.current === token) setError(e instanceof Error ? e.message : String(e))
+      if (reqToken.current === activeToken) setError(e instanceof Error ? e.message : String(e))
     } finally {
-      if (reqToken.current === token) setLoading(false)
+      if (reqToken.current === activeToken) {
+        setLoadingSourceIds((prev) => {
+          const next = new Set(prev)
+          next.delete(r.sourceId)
+          return next
+        })
+      }
     }
   }
 
-  const hasResults = mode === 'all' ? allResults.length > 0 : (single?.items.length ?? 0) > 0
+  const visibleAllResults = useMemo(
+    () => allResults.filter((r) => loading || r.items.length > 0 || !!r.error),
+    [allResults, loading]
+  )
+  const hasResults = mode === 'all' ? visibleAllResults.length > 0 : (single?.items.length ?? 0) > 0
 
   return (
     <div>
@@ -375,10 +457,10 @@ function SearchTab({ runtime, sources }: { runtime: AppRuntime; sources: Source[
             { value: 'single', label: t('browse.singleSource') }
           ]}
           value={mode}
-          onChange={setMode}
+          onChange={changeMode}
         />
         {mode === 'single' && (
-          <SelectInput value={sourceId} onChange={(e) => setSourceId(e.target.value)}>
+          <SelectInput value={sourceId} onChange={(e) => setSourceId(e.target.value)} aria-label={t('browse.singleSource')}>
             {sources.map((s) => (
               <option key={s.id} value={s.id}>
                 {s.name}
@@ -391,7 +473,7 @@ function SearchTab({ runtime, sources }: { runtime: AppRuntime; sources: Source[
         <div className="relative flex-1">
           <Icon name="search" size={17} className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-faint" />
           <TextInput
-            className="pl-10 pr-10"
+            className="w-full pl-10 pr-10"
             placeholder={t('browse.searchPlaceholder')}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
@@ -401,12 +483,16 @@ function SearchTab({ runtime, sources }: { runtime: AppRuntime; sources: Source[
             <button
               type="button"
               onClick={() => {
+                reqToken.current += 1
+                setLoading(false)
+                setLoadingSourceIds(new Set())
+                setHasSearched(false)
                 setQuery('')
                 setAllResults([])
                 setSingle(null)
               }}
               aria-label={t('common.close')}
-              className="absolute right-3 top-1/2 grid size-6 -translate-y-1/2 cursor-pointer place-items-center rounded-full text-muted hover:bg-surface-3 hover:text-fg"
+              className="touch-target absolute right-2 top-1/2 grid size-6 -translate-y-1/2 cursor-pointer place-items-center rounded-full text-muted hover:bg-surface-3 hover:text-fg"
             >
               <Icon name="clear" size={16} />
             </button>
@@ -433,29 +519,36 @@ function SearchTab({ runtime, sources }: { runtime: AppRuntime; sources: Source[
       )}
       {!hasResults && !loading && !error && (
         <div className="mt-6">
-          <EmptyState icon="search" title={t('browse.searchEmptyTitle')} hint={t('browse.searchEmptyHint')} />
+          <EmptyState
+            icon="search"
+            title={hasSearched ? t('browse.noResultsTitle') : t('browse.searchEmptyTitle')}
+            hint={hasSearched ? t('browse.noResultsHint') : t('browse.searchEmptyHint')}
+          />
         </div>
       )}
 
       {mode === 'all' ? (
-        allResults.map((r) => (
-          <div key={r.sourceId}>
-            <SectionHeading
-              title={r.sourceName}
-              action={r.error ? <span className="text-xs font-normal normal-case text-danger">{r.error}</span> : undefined}
-            />
-            {r.items.length === 0 && loading && !r.error ? (
-              <MediaGridSkeleton count={6} />
-            ) : (
-              <MediaGrid>{r.items.map((m) => <MediaCard key={m.id} media={m} />)}</MediaGrid>
-            )}
-            {r.hasNextPage && (
-              <Btn variant="outline" className="mt-4 w-full" onClick={() => void loadMoreSource(r)} disabled={loading}>
-                {loading ? t('common.loading') : t('browse.loadMoreFrom', { name: r.sourceName })}
-              </Btn>
-            )}
-          </div>
-        ))
+        visibleAllResults.map((r) => {
+          const sourceLoading = loadingSourceIds.has(r.sourceId)
+          return (
+            <div key={r.sourceId}>
+              <SectionHeading
+                title={r.sourceName}
+                action={r.error ? <span className="text-xs font-normal normal-case text-danger">{r.error}</span> : undefined}
+              />
+              {r.items.length === 0 && loading && !r.error ? (
+                <MediaGridSkeleton count={6} />
+              ) : (
+                <MediaGrid>{r.items.map((m) => <MediaCard key={m.id} media={m} />)}</MediaGrid>
+              )}
+              {r.hasNextPage && (
+                <Btn variant="outline" className="mt-4 w-full" onClick={() => void loadMoreSource(r)} disabled={sourceLoading}>
+                  {sourceLoading ? t('common.loading') : t('browse.loadMoreFrom', { name: r.sourceName })}
+                </Btn>
+              )}
+            </div>
+          )
+        })
       ) : (
         <>
           <div className="mt-5">

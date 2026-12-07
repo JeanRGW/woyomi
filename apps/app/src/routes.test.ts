@@ -19,6 +19,16 @@ describe('parseHash', () => {
     expect(parseHash('#/reader/src/med/ep/1')).toEqual({ name: 'reader', sourceId: 'src', mediaId: 'med', episodeId: 'ep/1' })
     expect(parseHash('#/player/src/med/ep')).toEqual({ name: 'player', sourceId: 'src', mediaId: 'med', episodeId: 'ep' })
   })
+
+  it('round-trips encoded ids containing slashes, hashes, and query characters', () => {
+    const readerRoute = { name: 'reader' as const, sourceId: 'src/1', mediaId: 'series/42?a=1#top', episodeId: 'ch/10%20final' }
+    navigate(readerRoute, { replace: true })
+    expect(parseHash(window.location.hash)).toEqual(readerRoute)
+
+    const playerRoute = { name: 'player' as const, sourceId: 'anime', mediaId: 'show/2025', episodeId: 'ep/1#dub' }
+    navigate(playerRoute, { replace: true })
+    expect(parseHash(window.location.hash)).toEqual(playerRoute)
+  })
 })
 
 describe('goBackOrLibrary', () => {

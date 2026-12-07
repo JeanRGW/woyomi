@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { getRuntime, isTauri, type AppRuntime } from './runtime'
+import { recordInAppNavigation } from './router-history'
 import { BrowseView } from './views/BrowseView'
 import { HistoryView } from './views/HistoryView'
 import { LibraryView } from './views/LibraryView'
@@ -27,15 +28,37 @@ export type Route =
   | { name: 'settings' }
   | { name: 'plugin-settings' }
 
+function safeDecodeSegment(segment: string): string {
+  try {
+    return decodeURIComponent(segment)
+  } catch {
+    return segment
+  }
+}
+
 export function parseHash(hash: string): Route {
   const [path, ...rest] = hash.replace(/^#\/?/, '').split('/')
   switch (path) {
     case 'media':
-      return { name: 'media', sourceId: rest[0] ?? '', mediaId: rest.slice(1).join('/') }
+      return {
+        name: 'media',
+        sourceId: safeDecodeSegment(rest[0] ?? ''),
+        mediaId: rest.slice(1).map(safeDecodeSegment).join('/')
+      }
     case 'reader':
-      return { name: 'reader', sourceId: rest[0] ?? '', mediaId: rest[1] ?? '', episodeId: rest.slice(2).join('/') }
+      return {
+        name: 'reader',
+        sourceId: safeDecodeSegment(rest[0] ?? ''),
+        mediaId: safeDecodeSegment(rest[1] ?? ''),
+        episodeId: rest.slice(2).map(safeDecodeSegment).join('/')
+      }
     case 'player':
-      return { name: 'player', sourceId: rest[0] ?? '', mediaId: rest[1] ?? '', episodeId: rest.slice(2).join('/') }
+      return {
+        name: 'player',
+        sourceId: safeDecodeSegment(rest[0] ?? ''),
+        mediaId: safeDecodeSegment(rest[1] ?? ''),
+        episodeId: rest.slice(2).map(safeDecodeSegment).join('/')
+      }
     case 'store':
       return { name: 'store' }
     case 'downloads':
@@ -62,19 +85,22 @@ export function navigate(route: Route, opts?: { replace?: boolean }): void {
           ? '#/history'
           : route.name === 'downloads'
             ? '#/downloads'
-          : route.name === 'store'
-            ? '#/store'
-            : route.name === 'settings'
-              ? '#/settings'
-              : route.name === 'plugin-settings'
-                ? '#/settings/plugins'
-                : `#/${route.name}/${route.sourceId}/${route.mediaId}${route.name === 'reader' || route.name === 'player' ? `/${route.episodeId}` : ''}`
+            : route.name === 'store'
+              ? '#/store'
+              : route.name === 'settings'
+                ? '#/settings'
+                : route.name === 'plugin-settings'
+                  ? '#/settings/plugins'
+                  : `#/${route.name}/${encodeURIComponent(route.sourceId)}/${encodeURIComponent(route.mediaId)}${
+                      route.name === 'reader' || route.name === 'player' ? `/${encodeURIComponent(route.episodeId)}` : ''
+                    }`
   if (opts?.replace) {
     const url = `${window.location.pathname}${window.location.search}${path}`
     history.replaceState(null, '', url)
     // replaceState doesn't fire hashchange; notify the router manually
     window.dispatchEvent(new HashChangeEvent('hashchange'))
   } else {
+    if (window.location.hash !== path) recordInAppNavigation()
     window.location.hash = path
   }
 }
@@ -98,6 +124,7 @@ export function App() {
   const [runtime, setRuntime] = useState<AppRuntime | null>(null)
   const [initError, setInitError] = useState<string | null>(null)
   const [route, setRoute] = useState<Route>(parseHash(window.location.hash))
+  const mainRef = useRef<HTMLElement>(null)
 
   const loadRuntime = useCallback(() => {
     setInitError(null)
@@ -114,9 +141,16 @@ export function App() {
   // Re-apply a stored language once the runtime (and its prefs) is available.
   useEffect(() => {
     if (!runtime) return
-    runtime.getLocale().then((locale) => {
-      if (locale && locale in messages) setLocale(locale)
-    })
+    let cancelled = false
+    runtime
+      .getLocale()
+      .then((locale) => {
+        if (!cancelled && locale && locale in messages) setLocale(locale)
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
   }, [runtime, setLocale])
 
   useEffect(() => {
@@ -124,6 +158,10 @@ export function App() {
     window.addEventListener('hashchange', onHash)
     return () => window.removeEventListener('hashchange', onHash)
   }, [])
+
+  useEffect(() => {
+    mainRef.current?.scrollTo({ top: 0 })
+  }, [route])
 
   if (!runtime) {
     return (
@@ -155,22 +193,27 @@ export function App() {
           <div className="flex items-center px-5 pb-6 pt-6">
             <img src={logoUrl} alt="woyomi" className="h-7" />
           </div>
-          <nav className="flex flex-col gap-1 px-3">
-            {tabs.map((tab) => (
-              <button
-                key={tab.labelKey}
-                onClick={() => navigate(tab.route)}
-                className={`group flex items-center gap-3 rounded-xl px-3 py-2.5 text-left text-sm font-semibold transition-colors ${
-                  isActive(route, tab.route) ? 'bg-accent-soft text-accent' : 'text-muted hover:bg-surface-2 hover:text-fg'
-                }`}
-              >
-                <Icon name={tab.icon} size={19} />
-                {t(tab.labelKey)}
-              </button>
-            ))}
+          <nav aria-label={t('nav.main')} className="flex flex-col gap-1 px-3">
+            {tabs.map((tab) => {
+              const active = isActive(route, tab.route)
+              return (
+                <button
+                  key={tab.labelKey}
+                  type="button"
+                  aria-current={active ? 'page' : undefined}
+                  onClick={() => navigate(tab.route)}
+                  className={`group flex items-center gap-3 rounded-xl px-3 py-2.5 text-left text-sm font-semibold transition-colors ${
+                    active ? 'bg-accent-soft text-accent' : 'text-muted hover:bg-surface-2 hover:text-fg'
+                  }`}
+                >
+                  <Icon name={tab.icon} size={19} />
+                  {t(tab.labelKey)}
+                </button>
+              )
+            })}
           </nav>
           {isTauri() && (
-            <div className="mt-auto px-5 pb-5">
+            <div className="mt-auto px-5 pb-[calc(1.25rem+var(--sab))]">
               <span className="inline-flex items-center gap-1.5 rounded-full border border-line px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-muted">
                 <span className="size-1.5 rounded-full bg-ok" />
                 {t('common.native')}
@@ -180,28 +223,34 @@ export function App() {
         </aside>
       )}
 
-      <main className={`min-w-0 flex-1 overflow-y-auto ${bare ? '' : 'pb-[calc(68px+var(--sab))] md:pb-0'}`}>
+      <main ref={mainRef} className={`min-w-0 flex-1 overflow-y-auto ${bare ? 'pb-[var(--sab)]' : 'pb-[calc(68px+var(--sab))] md:pb-[var(--sab)]'}`}>
         <Content route={route} runtime={runtime} />
       </main>
 
       {!bare && (
         <nav
+          aria-label={t('nav.main')}
           className="fixed inset-x-0 bottom-0 z-40 border-t border-line-soft bg-surface/85 backdrop-blur-md md:hidden"
-          style={{ paddingBottom: 'var(--sab)' }}
+          style={{ paddingBottom: 'var(--sab)', paddingLeft: 'var(--sal)', paddingRight: 'var(--sar)' }}
         >
           <div className="grid grid-cols-5">
-            {tabs.map((tab) => (
-              <button
-                key={tab.labelKey}
-                onClick={() => navigate(tab.route)}
-                className={`flex flex-col items-center gap-1 py-2 text-[10px] font-bold transition-colors ${
-                  isActive(route, tab.route) ? 'text-accent' : 'text-muted'
-                }`}
-              >
-                <Icon name={tab.icon} size={21} />
-                {t(tab.labelKey)}
-              </button>
-            ))}
+            {tabs.map((tab) => {
+              const active = isActive(route, tab.route)
+              return (
+                <button
+                  key={tab.labelKey}
+                  type="button"
+                  aria-current={active ? 'page' : undefined}
+                  onClick={() => navigate(tab.route)}
+                  className={`flex min-w-0 flex-col items-center gap-1 px-1 py-2 text-[10px] font-bold transition-colors ${
+                    active ? 'text-accent' : 'text-muted'
+                  }`}
+                >
+                  <Icon name={tab.icon} size={21} />
+                  <span className="max-w-full truncate">{t(tab.labelKey)}</span>
+                </button>
+              )
+            })}
           </div>
         </nav>
       )}
