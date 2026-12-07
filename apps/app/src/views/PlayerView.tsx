@@ -35,7 +35,7 @@ export function PlayerView({ runtime, sourceId, mediaId, episodeId }: { runtime:
     }
   }, [runtime.engine.prefs])
 
-  return <PlayerSession key={episodeId} runtime={runtime} sourceId={sourceId} mediaId={mediaId} episodeId={episodeId} />
+  return <PlayerSession key={`${sourceId}:${mediaId}:${episodeId}`} runtime={runtime} sourceId={sourceId} mediaId={mediaId} episodeId={episodeId} />
 }
 
 function PlayerSession({ runtime, sourceId, mediaId, episodeId }: { runtime: AppRuntime; sourceId: string; mediaId: string; episodeId: string }) {

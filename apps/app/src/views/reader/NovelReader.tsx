@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import type { Episode } from '@woyomi/core'
 import { sanitizeHtml } from '../../sanitize'
 import { useMediaQuery } from '../../hooks'
@@ -51,10 +51,24 @@ export function NovelReader({
   const lastSeekRequestIdRef = useRef<number | null>(null)
   const typographyKey = `${prefs.fontFamily}:${prefs.fontSize}:${prefs.lineHeight}:${prefs.columnWidth}:${prefs.paragraphSpacing}`
   const lastTypographyKeyRef = useRef(typographyKey)
+  const lastWidthRef = useRef<number>(0)
 
   const [currentProgress, setCurrentProgress] = useState(initialProgress ?? 0)
 
   const safeHtml = useMemo(() => sanitizeHtml(html), [html])
+  const hasContent = safeHtml.trim().length > 0
+
+  /**
+   * Compute scrollable distance over the article text itself (excluding the
+   * ChapterClosureCard) so progress reaches 1.0 right at the end of the text
+   * and short chapters (scrollHeight <= clientHeight) can still finish.
+   */
+  const getArticleMaxScroll = useCallback((el: HTMLDivElement): number => {
+    const article = articleRef.current
+    if (!article) return Math.max(0, el.scrollHeight - el.clientHeight)
+    const articleBottom = article.offsetTop + article.offsetHeight
+    return Math.max(0, articleBottom - el.clientHeight)
+  }, [])
 
   useEffect(() => {
     restoredRef.current = false
@@ -71,10 +85,31 @@ export function NovelReader({
     if (!el) return
     const progress = lastReportedProgressRef.current >= 0 ? lastReportedProgressRef.current : (initialProgress ?? 0)
     const clamped = Math.min(1, Math.max(0, progress))
-    el.scrollTop = Math.round(clamped * Math.max(0, el.scrollHeight - el.clientHeight))
+    el.scrollTop = Math.round(clamped * getArticleMaxScroll(el))
     lastReportedProgressRef.current = clamped
     onProgressChange?.(clamped)
-  }, [typographyKey, initialProgress, onProgressChange])
+  }, [typographyKey, initialProgress, onProgressChange, getArticleMaxScroll])
+
+  // Preserve logical reading position across viewport width changes (phone rotation / window resize).
+  useEffect(() => {
+    const el = containerRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    lastWidthRef.current = el.clientWidth
+    const ro = new ResizeObserver(() => {
+      const nextWidth = el.clientWidth
+      if (nextWidth === lastWidthRef.current || nextWidth <= 0) return
+      lastWidthRef.current = nextWidth
+      if (!restoredRef.current) return
+      const progress = lastReportedProgressRef.current
+      if (progress < 0) return
+      const maxScroll = getArticleMaxScroll(el)
+      if (maxScroll > 0) {
+        el.scrollTop = Math.round(Math.min(1, Math.max(0, progress)) * maxScroll)
+      }
+    })
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [getArticleMaxScroll])
 
   useEffect(() => {
     const el = containerRef.current
@@ -114,18 +149,33 @@ export function NovelReader({
     const el = containerRef.current
     if (!el) return
 
+    const checkShortChapter = () => {
+      if (!hasContent) return
+      if (getArticleMaxScroll(el) <= 0) {
+        restoredRef.current = true
+        setCurrentProgress(1)
+        if (lastReportedProgressRef.current !== 1) {
+          lastReportedProgressRef.current = 1
+          onProgressChange?.(1)
+        }
+      }
+    }
+
     if (typeof initialProgress !== 'number' || initialProgress <= 0 || initialProgress >= 0.99) {
       restoredRef.current = true
-      return
+      const rafShort = requestAnimationFrame(checkShortChapter)
+      return () => cancelAnimationFrame(rafShort)
     }
 
     const attemptRestore = () => {
       if (userInteractedRef.current || !el) return
-      const maxScroll = el.scrollHeight - el.clientHeight
+      const maxScroll = getArticleMaxScroll(el)
       if (maxScroll > 0) {
         el.scrollTop = Math.round(initialProgress * maxScroll)
         restoredRef.current = true
         lastReportedProgressRef.current = initialProgress
+      } else {
+        checkShortChapter()
       }
     }
 
@@ -150,7 +200,7 @@ export function NovelReader({
       window.clearTimeout(settleTimeout)
       ro.disconnect()
     }
-  }, [html, initialProgress])
+  }, [html, hasContent, initialProgress, getArticleMaxScroll, onProgressChange])
 
   // Seek on request
   useEffect(() => {
@@ -161,12 +211,13 @@ export function NovelReader({
 
     const el = containerRef.current
     if (!el) return
-    const maxScroll = el.scrollHeight - el.clientHeight
+    const maxScroll = getArticleMaxScroll(el)
     const targetProgress = Math.min(1, Math.max(0, seek.progress))
     el.scrollTop = Math.round(targetProgress * maxScroll)
+    setCurrentProgress(targetProgress)
     lastReportedProgressRef.current = targetProgress
     onProgressChange?.(targetProgress)
-  }, [seek, onProgressChange])
+  }, [seek, onProgressChange, getArticleMaxScroll])
 
   // RAF-throttled scroll progress
   const handleScroll = () => {
@@ -180,8 +231,8 @@ export function NovelReader({
       scrollRafRef.current = null
       const el = containerRef.current
       if (!el) return
-      const maxScroll = el.scrollHeight - el.clientHeight
-      const progress = maxScroll > 0 ? Math.min(1, Math.max(0, el.scrollTop / maxScroll)) : 0
+      const maxScroll = getArticleMaxScroll(el)
+      const progress = maxScroll > 0 ? Math.min(1, Math.max(0, el.scrollTop / maxScroll)) : hasContent ? 1 : 0
       setCurrentProgress(progress)
       if (Math.abs(progress - lastReportedProgressRef.current) > 0.001 || progress === 0 || progress === 1) {
         lastReportedProgressRef.current = progress
@@ -259,11 +310,35 @@ export function NovelReader({
   }, [keyboardEnabled, reducedMotion])
 
   const handleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement | null
+    const anchor = target?.closest('a')
+    if (anchor) {
+      // Intercept links so `#fragment` footnotes never hijack the SPA hash router
+      // and external links never navigate the main Tauri WebView away from the app.
+      const href = anchor.getAttribute('href') ?? ''
+      e.preventDefault()
+      if (href.startsWith('#')) {
+        const rawFragment = href.slice(1)
+        let fragment = rawFragment
+        try {
+          fragment = decodeURIComponent(rawFragment)
+        } catch {
+          // keep raw fragment when `%` escapes are malformed
+        }
+        if (fragment && articleRef.current) {
+          const dest = articleRef.current.querySelector(`[name="${CSS.escape(fragment)}"]`)
+          dest?.scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth' })
+        }
+      } else if (/^https?:/i.test(href)) {
+        window.open(href, '_blank', 'noopener,noreferrer')
+      }
+      return
+    }
+
     const selection = window.getSelection()
     if (selection && selection.toString().length > 0) return
 
-    const target = e.target as HTMLElement | null
-    if (target?.closest('a, button, input, textarea, select, details, [role="button"], [contenteditable="true"]')) {
+    if (target?.closest('button, input, textarea, select, details, [role="button"], [contenteditable]')) {
       return
     }
 
@@ -277,7 +352,8 @@ export function NovelReader({
     '--novel-column-width': `${prefs.columnWidth}ch`,
     '--novel-paragraph-spacing': `${prefs.paragraphSpacing}em`,
     '--novel-fg': NOVEL_FOREGROUNDS[prefs.background] ?? NOVEL_FOREGROUNDS.ink,
-    touchAction: 'pan-y'
+    touchAction: 'pan-y',
+    WebkitTextSizeAdjust: '100%'
   } as CSSProperties
 
   return (
@@ -295,7 +371,7 @@ export function NovelReader({
           chapter={chapter}
           nextEpisode={nextEpisode}
           autoNext={autoNext}
-          canAutoAdvance={restoredRef.current && currentProgress >= 0.95}
+          canAutoAdvance={restoredRef.current && currentProgress >= 0.99}
           onNext={onNext}
           onRestart={() => {
             const el = containerRef.current

@@ -23,7 +23,7 @@ import {
 } from './reader-nav'
 import { useTouchGestures } from './pinch'
 import { ReaderImage } from './ImagePage'
-import { ignoreReaderKey } from './reader-keyboard'
+import { ignoreReaderKey, isExternalDirectImageUrl } from './reader-keyboard'
 import { ChapterClosureCard } from './ChapterClosureCard'
 
 const DOUBLE_TAP_MS = 200
@@ -80,6 +80,7 @@ export function PagedReader({
   const [zoom, setZoom] = useState(1)
   const containerRef = useRef<HTMLDivElement>(null)
   const tapTimer = useRef<number | undefined>(undefined)
+  const lastHandledSeekId = useRef<number | undefined>(seek?.requestId)
   const zoomRef = useRef(zoom)
   useEffect(() => {
     zoomRef.current = zoom
@@ -89,7 +90,9 @@ export function PagedReader({
   const pendingZoomScroll = useRef<{ left: number; top: number } | null>(null)
 
   const view = viewForPage(page, total, double)
-  const widthFit = !double && fit === 'width' && zoom === 1
+  // Keep width-fit mode independent of zoom so zooming in on tall webtoon pages
+  // scales width up with `height: auto` instead of shrinking to viewport height.
+  const widthFit = !double && fit === 'width'
 
   useEffect(() => {
     onViewChange(view)
@@ -110,21 +113,49 @@ export function PagedReader({
     }
   }, [])
 
-  // reset scroll and cancel fling when the view changes
+  // reset zoom/scroll and cancel fling when the view changes
   useEffect(() => {
     cancelFling()
+    zoomRef.current = 1
+    setZoom(1)
     const el = containerRef.current
     if (el) {
       el.scrollTop = 0
-      el.scrollLeft = 0
+      el.scrollLeft = direction === 'rtl' ? Math.max(0, el.scrollWidth - el.clientWidth) : 0
     }
-  }, [view.start])
+  }, [view.start, page, direction])
+
+  // Preload the next 1–2 pages in the background so page turns stay snappy on
+  // slow networks without flooding the CDN.
+  useEffect(() => {
+    if (page >= total) return
+    const preloadIndices = [view.readingEnd + 1, view.readingEnd + 2].filter((idx) => idx >= 0 && idx < total)
+    const imgs = preloadIndices.map((idx) => {
+      const img = new Image()
+      const src = images[idx]
+      if (src) {
+        if (isExternalDirectImageUrl(src)) img.referrerPolicy = 'no-referrer'
+        img.src = src
+      }
+      return img
+    })
+    return () => {
+      for (const img of imgs) img.removeAttribute('src')
+    }
+  }, [view.readingEnd, page, total, images])
 
   // RTL never reverses page order: direction only affects tap zones and the
   // double-page arrangement, so stepping is a plain file-index walk.
   const turnBy = (positions: number) => {
     cancelFling()
-    setPage((prev) => Math.min(total, Math.max(0, prev + positions)))
+    setPage((prev) => {
+      if (prev === total && positions < 0 && total > 0) {
+        // Stepping back from the closure card on an odd-length double-page
+        // chapter lands on the final spread instead of skipping the last page.
+        return viewForPage(total - 1, total, double).start
+      }
+      return Math.min(total, Math.max(0, prev + positions))
+    })
   }
 
   const applyZoom = (next: number, focus?: { x: number; y: number }) => {
@@ -248,7 +279,8 @@ export function PagedReader({
   })
 
   useEffect(() => {
-    if (!seek) return
+    if (!seek || seek.requestId === lastHandledSeekId.current) return
+    lastHandledSeekId.current = seek.requestId
     cancelFling()
     setPage(Math.min(total, Math.max(0, Math.floor(seek.page))))
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -384,9 +416,11 @@ export function PagedReader({
                 style={
                   double
                     ? { maxWidth: '100%', maxHeight: '100%', width: 'auto', height: 'auto', objectFit: 'contain' }
-                    : zoom !== 1
-                      ? { maxWidth: 'none', maxHeight: 'none', width: '100%', height: '100%', objectFit: 'contain' }
-                      : undefined
+                    : widthFit
+                      ? { maxWidth: 'none', maxHeight: 'none', width: '100%', height: 'auto' }
+                      : zoom !== 1
+                        ? { maxWidth: 'none', maxHeight: 'none', width: '100%', height: '100%', objectFit: 'contain' }
+                        : undefined
                 }
               />
             )

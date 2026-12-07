@@ -1,15 +1,17 @@
 import { useEffect } from 'react'
 
-/** Keep the display awake while reading when the browser/WebView supports it. */
+/** Keep the display awake while reading/watching when the browser/WebView supports it. */
 export function useWakeLock(enabled: boolean): void {
   useEffect(() => {
     if (!enabled || !('wakeLock' in navigator)) return
 
     let cancelled = false
+    let acquiring = false
     let sentinel: WakeLockSentinel | undefined
 
     const acquire = async () => {
-      if (cancelled || sentinel || document.visibilityState !== 'visible') return
+      if (cancelled || acquiring || sentinel || document.visibilityState !== 'visible') return
+      acquiring = true
       try {
         const next = await navigator.wakeLock.request('screen')
         if (cancelled || document.visibilityState !== 'visible') {
@@ -26,6 +28,8 @@ export function useWakeLock(enabled: boolean): void {
         )
       } catch {
         // Unsupported contexts and denied requests should not interrupt reading.
+      } finally {
+        acquiring = false
       }
     }
 
@@ -44,7 +48,9 @@ export function useWakeLock(enabled: boolean): void {
     return () => {
       cancelled = true
       document.removeEventListener('visibilitychange', onVisibilityChange)
-      void sentinel?.release()
+      const current = sentinel
+      sentinel = undefined
+      void current?.release()
     }
   }, [enabled])
 }
