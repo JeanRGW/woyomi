@@ -265,7 +265,7 @@ function SettingsPanel({ state, actions }: { state: PlayerControlsState; actions
   return (
     <div ref={dialogRef} className="absolute inset-0 z-40" data-player-control role="dialog" aria-modal="true" aria-label={t('player.settings')}>
       <button type="button" tabIndex={-1} data-dialog-backdrop aria-label={t('common.close')} onClick={() => actions.setMenu()} className="absolute inset-0 cursor-default bg-black/45" />
-      <div className="absolute inset-x-0 bottom-0 ml-[var(--sal)] mr-[var(--sar)] rounded-t-2xl border-t border-white/10 bg-surface/95 p-4 pb-[calc(var(--sab)+1rem)] shadow-2xl backdrop-blur-xl sm:inset-y-0 sm:left-auto sm:right-0 sm:ml-0 sm:w-80 sm:rounded-none sm:border-l sm:border-t-0 sm:pb-4">
+      <div className="absolute inset-x-0 bottom-0 ml-[var(--sal)] mr-[var(--sar)] max-h-[85%] overflow-y-auto rounded-t-2xl border-t border-white/10 bg-surface/95 p-4 pb-[calc(var(--sab)+1rem)] shadow-2xl backdrop-blur-xl sm:inset-y-0 sm:left-auto sm:right-0 sm:ml-0 sm:max-h-full sm:w-80 sm:rounded-none sm:border-l sm:border-t-0 sm:pb-4">
         <div className="mb-5 flex items-center justify-between">
           <h2 className="text-xs font-extrabold uppercase tracking-wider text-muted">{t('player.settings')}</h2>
           <ChromeButton label={t('common.close')} icon="x" onClick={() => actions.setMenu()} />
@@ -357,6 +357,7 @@ function LockedChrome({ state, actions }: { state: PlayerControlsState; actions:
 export function PlayerControls({ state, actions }: { state: PlayerControlsState; actions: PlayerControlsActions }) {
   const t = useT()
   const timelineScrubbingRef = useRef(false)
+  const scrubValueRef = useRef<number | undefined>(undefined)
   if (state.locked) return <LockedChrome state={state} actions={actions} />
 
   const seekSpan = state.seekEnd - state.seekStart
@@ -437,26 +438,45 @@ export function PlayerControls({ state, actions }: { state: PlayerControlsState;
                 disabled={!state.canSeek}
                 onPointerDown={(event) => {
                   timelineScrubbingRef.current = true
-                  event.currentTarget.setPointerCapture(event.pointerId)
-                  actions.previewSeek(Number(event.currentTarget.value))
-                }}
-                onInput={(event) => {
                   const target = Number(event.currentTarget.value)
+                  scrubValueRef.current = target
+                  actions.previewSeek(target)
+                }}
+                onChange={(event) => {
+                  const target = Number(event.currentTarget.value)
+                  scrubValueRef.current = target
                   if (timelineScrubbingRef.current) actions.previewSeek(target)
                   else actions.seekTo(target)
                 }}
                 onPointerUp={(event) => {
                   if (!timelineScrubbingRef.current) return
                   timelineScrubbingRef.current = false
-                  actions.seekTo(Number(event.currentTarget.value))
+                  const target = scrubValueRef.current ?? Number(event.currentTarget.value)
+                  scrubValueRef.current = undefined
+                  actions.seekTo(target)
+                }}
+                onTouchEnd={(event) => {
+                  if (!timelineScrubbingRef.current) return
+                  timelineScrubbingRef.current = false
+                  const target = scrubValueRef.current ?? Number(event.currentTarget.value)
+                  scrubValueRef.current = undefined
+                  actions.seekTo(target)
                 }}
                 onPointerCancel={() => {
                   timelineScrubbingRef.current = false
+                  scrubValueRef.current = undefined
                   actions.cancelSeekPreview()
+                }}
+                onKeyUp={(event) => {
+                  if (!timelineScrubbingRef.current) return
+                  timelineScrubbingRef.current = false
+                  const target = scrubValueRef.current ?? Number(event.currentTarget.value)
+                  scrubValueRef.current = undefined
+                  actions.seekTo(target)
                 }}
                 aria-label={t('player.timeline')}
                 aria-valuetext={formatTime(state.currentTime, state.duration)}
-                className="player-timeline min-w-0 flex-1"
+                className="player-timeline min-w-0 flex-1 touch-none"
                 style={{ backgroundImage: rangeBackground }}
               />
               {state.isLive && state.behindLive ? (

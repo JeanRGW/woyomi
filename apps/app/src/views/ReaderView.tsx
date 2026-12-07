@@ -53,10 +53,13 @@ function ReaderSession({ runtime, sourceId, mediaId, episodeId }: { runtime: App
   const lastSavedRef = useRef<number | null>(null)
   const lastSavedTextRef = useRef<number | null>(null)
   const seekRequestId = useRef(0)
-  // live mirror of `view`/`textProgress`/`total` so unmount-time effects read
-  // the current page (updated after render, never during render)
+  // live mirror of `view`/`textProgress`/`total`/restore readiness so unmount
+  // and pagehide/visibilitychange flushes never overwrite saved progress with 0
+  // before restore has completed.
   const viewRef = useRef(view)
   const textProgressRef = useRef(textProgress)
+  const pagePositionReadyRef = useRef(false)
+  const textPositionReadyRef = useRef(false)
   const hasReportedView = useRef(false)
   const readerContentRef = useRef<HTMLDivElement>(null)
   const handleViewChange = useCallback((nextView: PageView) => {
@@ -72,6 +75,8 @@ function ReaderSession({ runtime, sourceId, mediaId, episodeId }: { runtime: App
     viewRef.current = view
     textProgressRef.current = textProgress
     totalRef.current = total
+    pagePositionReadyRef.current = initialPage !== null
+    textPositionReadyRef.current = initialTextProgress !== null
   })
 
   useWakeLock(prefsLoaded && prefs.keepAwake)
@@ -84,7 +89,7 @@ function ReaderSession({ runtime, sourceId, mediaId, episodeId }: { runtime: App
     let cancelled = false
     ;(async () => {
       try {
-        const local = await runtime.downloads?.localChapterContent(episodeId)
+        const local = await runtime.downloads?.localChapterContent(episodeId).catch(() => undefined)
         if (cancelled) return
         if (local) {
           setContent(local)
@@ -95,7 +100,7 @@ function ReaderSession({ runtime, sourceId, mediaId, episodeId }: { runtime: App
           setContent(
             chapterContent.type === 'pages' && chapterContent.headers
               ? { ...chapterContent, images: chapterContent.images.map((url) => imageSrc(url, chapterContent.headers) ?? url) }
-            : chapterContent
+              : chapterContent
           )
         }
       } catch (e) {
@@ -118,8 +123,21 @@ function ReaderSession({ runtime, sourceId, mediaId, episodeId }: { runtime: App
         try {
           const record = await runtime.downloads?.get(episodeId)
           if (cancelled || record?.state !== 'complete' || record.kind === 'mp4') return
-          setMedia(record.media)
-          setEpisodes([record.episode])
+          const [cached, completeForMedia, prog] = await Promise.all([
+            runtime.mediaCache.get(record.media.id).catch(() => undefined),
+            runtime.downloads?.listCompleteForMedia(record.media.id).catch(() => []) ?? Promise.resolve([]),
+            runtime.store.getProgress(record.media.id).catch(() => undefined)
+          ])
+          if (cancelled) return
+          const mergedById = new Map<string, Episode>()
+          for (const ep of cached?.episodes ?? []) mergedById.set(ep.id, ep)
+          for (const dl of completeForMedia) {
+            if (dl.kind !== 'mp4' && !mergedById.has(dl.episode.id)) mergedById.set(dl.episode.id, dl.episode)
+          }
+          if (!mergedById.has(record.episode.id)) mergedById.set(record.episode.id, record.episode)
+          setMedia(cached?.media ?? record.media)
+          setEpisodes([...mergedById.values()])
+          setSeen(new Set(prog?.seenEpisodeIds ?? []))
           await recordOpen(runtime, record.media, record.episode)
         } catch {
           // titles/chapter nav just stay minimal
@@ -149,12 +167,14 @@ function ReaderSession({ runtime, sourceId, mediaId, episodeId }: { runtime: App
   useEffect(() => {
     if (!prefsLoaded || total === 0 || initialPage !== null) return
     let cancelled = false
-    getReadPosition(runtime.engine.prefs, episodeId).then((saved) => {
-      if (cancelled) return
-      const restoredPage = restorePage(saved, total)
-      setView({ start: restoredPage, count: 1, readingStart: restoredPage, readingEnd: restoredPage })
-      setInitialPage(restoredPage)
-    })
+    getReadPosition(runtime.engine.prefs, episodeId)
+      .catch(() => undefined)
+      .then((saved) => {
+        if (cancelled) return
+        const restoredPage = restorePage(saved, total)
+        setView({ start: restoredPage, count: 1, readingStart: restoredPage, readingEnd: restoredPage })
+        setInitialPage(restoredPage)
+      })
     return () => {
       cancelled = true
     }
@@ -163,12 +183,14 @@ function ReaderSession({ runtime, sourceId, mediaId, episodeId }: { runtime: App
   useEffect(() => {
     if (!prefsLoaded || content?.type !== 'text' || initialTextProgress !== null) return
     let cancelled = false
-    getTextPosition(runtime.engine.prefs, episodeId).then((saved) => {
-      if (cancelled) return
-      const restored = restoreTextProgress(saved)
-      setInitialTextProgress(restored)
-      setTextProgress(restored)
-    })
+    getTextPosition(runtime.engine.prefs, episodeId)
+      .catch(() => undefined)
+      .then((saved) => {
+        if (cancelled) return
+        const restored = restoreTextProgress(saved)
+        setInitialTextProgress(restored)
+        setTextProgress(restored)
+      })
     return () => {
       cancelled = true
     }
@@ -207,16 +229,43 @@ function ReaderSession({ runtime, sourceId, mediaId, episodeId }: { runtime: App
     return () => window.clearTimeout(timerId)
   }, [runtime, episodeId, view.readingStart, total, initialPage, finished])
 
-  // flush a pending position on unmount (quick exit inside the debounce window)
-  useEffect(() => {
-    return () => {
+  const flushPosition = useCallback(() => {
+    if (pagePositionReadyRef.current) {
       const lastView = viewRef.current
       const finalTotal = totalRef.current
-      if (finalTotal === 0) return
-      const position = lastView.readingEnd === finalTotal - 1 ? finalTotal : lastView.readingStart
-      if (lastSavedRef.current !== position) saveReadPosition(runtime.engine.prefs, episodeId, position)
+      if (finalTotal > 0) {
+        const position = lastView.readingEnd === finalTotal - 1 ? finalTotal : lastView.readingStart
+        if (lastSavedRef.current !== position) {
+          lastSavedRef.current = position
+          saveReadPosition(runtime.engine.prefs, episodeId, position)
+        }
+      }
+    }
+    if (textPositionReadyRef.current) {
+      const progress = textProgressRef.current
+      const position = progress >= 0.99 ? 1 : progress
+      if (lastSavedTextRef.current !== position) {
+        lastSavedTextRef.current = position
+        saveTextPosition(runtime.engine.prefs, episodeId, position)
+      }
     }
   }, [runtime, episodeId])
+
+  // Flush pending progress on unmount, backgrounding, or tab/WebView close so
+  // progress inside the 400ms debounce window is never lost.
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') flushPosition()
+    }
+    const onPageHide = () => flushPosition()
+    document.addEventListener('visibilitychange', onVisibility)
+    window.addEventListener('pagehide', onPageHide)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility)
+      window.removeEventListener('pagehide', onPageHide)
+      flushPosition()
+    }
+  }, [flushPosition])
 
   const textFinished = content?.type === 'text' && !!content.html.trim() && textProgress >= 0.99
 
@@ -236,14 +285,6 @@ function ReaderSession({ runtime, sourceId, mediaId, episodeId }: { runtime: App
     }, 400)
     return () => window.clearTimeout(timeout)
   }, [content, initialTextProgress, textFinished, textProgress, runtime, episodeId])
-
-  useEffect(() => {
-    return () => {
-      const progress = textProgressRef.current
-      const position = progress >= 0.99 ? 1 : progress
-      if (position > 0 && lastSavedTextRef.current !== position) saveTextPosition(runtime.engine.prefs, episodeId, position)
-    }
-  }, [runtime, episodeId])
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -373,6 +414,7 @@ function ReaderSession({ runtime, sourceId, mediaId, episodeId }: { runtime: App
         mode={prefs.mode}
         onModeToggle={() => {
           // direction is per-mode: strip = vertical, pages = rtl/ltr
+          setPageSeek(undefined)
           const nextMode = prefs.mode === 'continuous' ? 'paged' : 'continuous'
           const nextDirection = nextMode === 'paged' ? (prefs.direction === 'vertical' ? 'rtl' : prefs.direction) : 'vertical'
           if (nextDirection !== prefs.direction) setPref('direction', nextDirection)
