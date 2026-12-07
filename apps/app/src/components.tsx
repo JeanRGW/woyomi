@@ -151,7 +151,9 @@ export function Modal({
             )
           )
         : []
-    focusable()[0]?.focus()
+    const items = focusable()
+    if (items[0]) items[0].focus()
+    else panel?.focus()
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault()
@@ -159,14 +161,22 @@ export function Modal({
         return
       }
       if (event.key !== 'Tab') return
-      const items = focusable()
-      const first = items[0]
-      const last = items[items.length - 1]
-      if (!first || !last) return
-      if (event.shiftKey && document.activeElement === first) {
+      const currentItems = focusable()
+      const first = currentItems[0]
+      const last = currentItems[currentItems.length - 1]
+      if (!first || !last) {
+        event.preventDefault()
+        panel?.focus()
+        return
+      }
+      const active = document.activeElement
+      if (!panel?.contains(active)) {
+        event.preventDefault()
+        ;(event.shiftKey ? last : first).focus()
+      } else if (event.shiftKey && active === first) {
         event.preventDefault()
         last.focus()
-      } else if (!event.shiftKey && document.activeElement === last) {
+      } else if (!event.shiftKey && active === last) {
         event.preventDefault()
         first.focus()
       }
@@ -192,7 +202,8 @@ export function Modal({
     >
       <div
         ref={panelRef}
-        className="max-h-[85dvh] w-full max-w-sm overflow-y-auto rounded-2xl border border-line bg-surface p-5 shadow-2xl"
+        tabIndex={-1}
+        className="max-h-[85%] w-full max-w-sm overflow-y-auto rounded-2xl border border-line bg-surface p-5 shadow-2xl focus:outline-none"
       >
         {children}
       </div>

@@ -190,8 +190,10 @@ export function SettingsView({ runtime }: { runtime: AppRuntime }) {
                     variant="danger"
                     className="min-h-9 shrink-0 px-3 text-xs"
                     onClick={() => {
-                      runtime.uninstall(p.registration.manifest.id)
-                      refresh()
+                      void runtime
+                        .uninstall(p.registration.manifest.id)
+                        .then(refresh)
+                        .catch((e) => showToast(e instanceof Error ? e.message : String(e), { tone: 'error' }))
                     }}
                   >
                     {t('settings.uninstall')}

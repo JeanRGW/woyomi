@@ -379,6 +379,16 @@ function SearchTab({ runtime, sources }: { runtime: AppRuntime; sources: Source[
     setMode(next)
   }
 
+  function changeSource(next: string) {
+    if (next === sourceId) return
+    reqToken.current += 1
+    setLoading(false)
+    setError('')
+    setHasSearched(false)
+    setSingle(null)
+    setSourceId(next)
+  }
+
   async function run(page = 1) {
     const q = query.trim()
     if (!q) return
@@ -460,7 +470,7 @@ function SearchTab({ runtime, sources }: { runtime: AppRuntime; sources: Source[
           onChange={changeMode}
         />
         {mode === 'single' && (
-          <SelectInput value={sourceId} onChange={(e) => setSourceId(e.target.value)} aria-label={t('browse.singleSource')}>
+          <SelectInput value={sourceId} onChange={(e) => changeSource(e.target.value)} aria-label={t('browse.singleSource')}>
             {sources.map((s) => (
               <option key={s.id} value={s.id}>
                 {s.name}

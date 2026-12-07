@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { fetchRepoIndex, isNewerVersion, type RepoPlugin } from '../provider'
 import type { AppRuntime } from '../runtime'
-import { createFetchProvider } from '../runtime'
+import { createAppFetchProvider } from '../runtime'
 import type { MediaType } from '@woyomi/core'
 import { useT } from '../i18n'
 import { useToast } from '../toast'
@@ -50,7 +50,7 @@ export function StoreView({ runtime }: { runtime: AppRuntime }) {
   const [message, setMessage] = useState('')
   const refreshSeqRef = useRef(0)
 
-  const provider = useMemo(() => createFetchProvider(), [])
+  const provider = useMemo(() => createAppFetchProvider(), [])
 
   useEffect(() => {
     void refresh()

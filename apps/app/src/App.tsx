@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { getRuntime, isTauri, type AppRuntime } from './runtime'
-import { recordInAppNavigation } from './router-history'
+import { currentHistoryDepth, historyStateWithDepth } from './router-history'
 import { BrowseView } from './views/BrowseView'
 import { HistoryView } from './views/HistoryView'
 import { LibraryView } from './views/LibraryView'
@@ -94,14 +94,15 @@ export function navigate(route: Route, opts?: { replace?: boolean }): void {
                   : `#/${route.name}/${encodeURIComponent(route.sourceId)}/${encodeURIComponent(route.mediaId)}${
                       route.name === 'reader' || route.name === 'player' ? `/${encodeURIComponent(route.episodeId)}` : ''
                     }`
+  const url = `${window.location.pathname}${window.location.search}${path}`
   if (opts?.replace) {
-    const url = `${window.location.pathname}${window.location.search}${path}`
-    history.replaceState(null, '', url)
+    history.replaceState(historyStateWithDepth(currentHistoryDepth()), '', url)
     // replaceState doesn't fire hashchange; notify the router manually
     window.dispatchEvent(new HashChangeEvent('hashchange'))
-  } else {
-    if (window.location.hash !== path) recordInAppNavigation()
-    window.location.hash = path
+  } else if (window.location.hash !== path) {
+    history.pushState(historyStateWithDepth(currentHistoryDepth() + 1), '', url)
+    // pushState doesn't fire hashchange; notify the router manually
+    window.dispatchEvent(new HashChangeEvent('hashchange'))
   }
 }
 
@@ -160,7 +161,7 @@ export function App() {
   }, [])
 
   useEffect(() => {
-    mainRef.current?.scrollTo({ top: 0 })
+    if (mainRef.current) mainRef.current.scrollTop = 0
   }, [route])
 
   if (!runtime) {

@@ -140,6 +140,7 @@ export const pt: Messages = {
   'media.markAllUnseen': 'Marcar todos como não vistos',
   'media.offlineSnapshot': 'Exibindo cópia salva',
   'media.showMoreEpisodes': 'Mostrar mais ({count} restantes)',
+  'media.showMoreEpisodes.one': 'Mostrar mais ({count} restante)',
 
   // history
   'history.emptyTitle': 'Nada assistido ou lido ainda',

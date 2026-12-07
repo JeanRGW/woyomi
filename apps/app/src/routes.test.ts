@@ -2,6 +2,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { navigate, parseHash } from './App'
 import { goBackOrLibrary } from './hooks'
+import { hasInAppHistory } from './router-history'
 
 describe('parseHash', () => {
   it('maps hashes to routes', () => {
@@ -33,8 +34,27 @@ describe('parseHash', () => {
 
 describe('goBackOrLibrary', () => {
   it('falls back to the library when there is no in-app history', () => {
+    history.replaceState(null, '', '#/media/src/1')
+    expect(hasInAppHistory()).toBe(false)
     goBackOrLibrary()
     expect(window.location.hash).toBe('#/library')
+  })
+
+  it('tracks in-app depth via history.state so browser back resets it', () => {
+    history.replaceState(null, '', '#/media/src/1')
+    expect(hasInAppHistory()).toBe(false)
+    navigate({ name: 'downloads' })
+    expect(hasInAppHistory()).toBe(true)
+    const backSpy = vi.spyOn(window.history, 'back').mockImplementation(() => {
+      history.replaceState(null, '', '#/media/src/1')
+    })
+    try {
+      goBackOrLibrary()
+      expect(backSpy).toHaveBeenCalled()
+      expect(hasInAppHistory()).toBe(false)
+    } finally {
+      backSpy.mockRestore()
+    }
   })
 })
 

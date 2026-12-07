@@ -145,6 +145,7 @@ const en = {
     'media.markAllUnseen': 'Mark all unseen',
     'media.offlineSnapshot': 'Showing saved copy',
     'media.showMoreEpisodes': 'Show more ({count} remaining)',
+    'media.showMoreEpisodes.one': 'Show more ({count} remaining)',
 
     // history
     'history.emptyTitle': 'Nothing watched or read yet',

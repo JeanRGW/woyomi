@@ -55,6 +55,8 @@ export function MediaView({ runtime, sourceId, mediaId }: { runtime: AppRuntime;
     setError('')
     setCoverOverride(undefined)
     setOfflineSnapshot(false)
+    setBusyEpisodeId(null)
+    setQualityEpisode(undefined)
     try {
       const [m, eps] = await Promise.all([runtime.engine.getMedia(sourceId, mediaId), runtime.engine.getEpisodes(sourceId, mediaId)])
       if (!alive()) return
@@ -258,8 +260,8 @@ export function MediaView({ runtime, sourceId, mediaId }: { runtime: AppRuntime;
       showToast(message, { tone: 'error', icon: 'download', duration: 6000 })
       setBusyEpisodeId(null)
     } finally {
-      if (!isVideoType(media.type) && loadSeqRef.current === seq) {
-        setBusyEpisodeId(null)
+      if (!isVideoType(media.type)) {
+        setBusyEpisodeId((cur) => (cur === episode.id ? null : cur))
       }
     }
   }

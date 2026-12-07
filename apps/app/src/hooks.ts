@@ -1,13 +1,12 @@
 import { useEffect, useState } from 'react'
 import type { Episode, Media } from '@woyomi/core'
 import { navigate } from './App'
-import { consumeInAppHistory, hasInAppHistory } from './router-history'
+import { hasInAppHistory } from './router-history'
 import type { AppRuntime } from './runtime'
 
 /** History back with a library fallback when there is no in-app history. */
 export function goBackOrLibrary(): void {
   if (hasInAppHistory()) {
-    consumeInAppHistory()
     window.history.back()
   } else {
     navigate({ name: 'library' })
