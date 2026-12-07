@@ -13,6 +13,11 @@ import {
 import type { LibraryStore } from '@woyomi/core'
 import type { DownloadRecord, DownloadStore } from './downloads'
 
+function nextTimestamp(previous?: number): number {
+  const now = Date.now()
+  return previous !== undefined && now <= previous ? previous + 1 : now
+}
+
 /** Parse a persisted row against its protocol schema; skip (and log) corrupt rows instead of crashing list paths. */
 function safeParseRow<S extends z.ZodTypeAny>(schema: S, json: string, label: string): z.infer<S> | undefined {
   try {
@@ -58,37 +63,48 @@ export class SqliteStore implements LibraryStore {
 
   private db(): Promise<Database> {
     if (!this.dbPromise) {
-      this.dbPromise = Database.load(this.path).then(async (db) => {
-        await db.execute(`CREATE TABLE IF NOT EXISTS library (
+      this.dbPromise = Database.load(this.path)
+        .then(async (db) => {
+          // WAL + busy_timeout prevent SQLITE_BUSY under concurrent downloads/prefs/sync
+          // and reduce flash fsync wear on mobile. Best-effort for test doubles.
+          await db.execute('PRAGMA journal_mode = WAL').catch(() => undefined)
+          await db.execute('PRAGMA synchronous = NORMAL').catch(() => undefined)
+          await db.execute('PRAGMA busy_timeout = 5000').catch(() => undefined)
+          await db.execute(`CREATE TABLE IF NOT EXISTS library (
           id TEXT PRIMARY KEY,
           meta TEXT NOT NULL
         )`)
-        await db.execute(`CREATE TABLE IF NOT EXISTS progress (
+          await db.execute(`CREATE TABLE IF NOT EXISTS progress (
           media_id TEXT PRIMARY KEY,
           seen TEXT NOT NULL
         )`)
-        await db.execute(`CREATE TABLE IF NOT EXISTS history (
+          await db.execute(`CREATE TABLE IF NOT EXISTS history (
           episode_id TEXT PRIMARY KEY,
           row TEXT NOT NULL
         )`)
-        await db.execute(`CREATE TABLE IF NOT EXISTS preferences (
+          await db.execute(`CREATE TABLE IF NOT EXISTS preferences (
           key TEXT PRIMARY KEY,
           value TEXT NOT NULL
         )`)
-        await db.execute(`CREATE TABLE IF NOT EXISTS plugins (
+          await db.execute(`CREATE TABLE IF NOT EXISTS plugins (
           id TEXT PRIMARY KEY,
           bundle TEXT NOT NULL
         )`)
-        await db.execute(`CREATE TABLE IF NOT EXISTS downloads (
+          await db.execute(`CREATE TABLE IF NOT EXISTS downloads (
           id TEXT PRIMARY KEY,
           row TEXT NOT NULL
         )`)
-        await db.execute(`CREATE TABLE IF NOT EXISTS media_pages (
+          await db.execute(`CREATE TABLE IF NOT EXISTS media_pages (
           id TEXT PRIMARY KEY,
           row TEXT NOT NULL
         )`)
-        return db
-      })
+          return db
+        })
+        .catch((err) => {
+          // Never permanently cache a failed open: allow subsequent retries.
+          this.dbPromise = undefined
+          throw err
+        })
     }
     return this.dbPromise
   }
@@ -97,7 +113,11 @@ export class SqliteStore implements LibraryStore {
     return this.withWriteLock(async () => {
       const db = await this.db()
       const existing = await this.get(media.id)
-      const meta: LibraryEntry = { media, status, addedAt: existing?.addedAt ?? Date.now(), updatedAt: Date.now() }
+      const tombstones = await this.readTombstones()
+      const tombTs = tombstones.entries.find((t) => t.id === media.id)?.deletedAt
+      const prevTs = Math.max(existing?.updatedAt ?? existing?.addedAt ?? -Infinity, tombTs ?? -Infinity)
+      const ts = nextTimestamp(Number.isFinite(prevTs) ? prevTs : undefined)
+      const meta: LibraryEntry = { media, status, addedAt: existing?.addedAt ?? ts, updatedAt: ts }
       await db.execute('INSERT OR REPLACE INTO library (id, meta) VALUES ($1, $2)', [media.id, JSON.stringify(meta)])
       await this.clearTombstone('entries', media.id)
     })
@@ -108,7 +128,8 @@ export class SqliteStore implements LibraryStore {
       const meta = await this.get(mediaId)
       if (!meta) return
       const db = await this.db()
-      const updated: LibraryEntry = { ...meta, status, updatedAt: Date.now() }
+      const ts = nextTimestamp(meta.updatedAt ?? meta.addedAt)
+      const updated: LibraryEntry = { ...meta, status, updatedAt: ts }
       await db.execute('INSERT OR REPLACE INTO library (id, meta) VALUES ($1, $2)', [mediaId, JSON.stringify(updated)])
     })
   }
@@ -117,8 +138,10 @@ export class SqliteStore implements LibraryStore {
     return this.withWriteLock(async () => {
       // Removing from the library leaves progress/history intact (Aniyomi/Mihon behavior).
       const db = await this.db()
+      const existing = await this.get(mediaId)
+      const prevTs = existing?.updatedAt ?? existing?.addedAt
       await db.execute('DELETE FROM library WHERE id = $1', [mediaId])
-      await this.putTombstone('entries', mediaId)
+      await this.putTombstone('entries', mediaId, prevTs)
     })
   }
 
@@ -142,11 +165,16 @@ export class SqliteStore implements LibraryStore {
   }
 
   async setSeenMany(mediaId: string, episodeIds: string[]): Promise<void> {
+    if (episodeIds.length === 0) return
     return this.withWriteLock(async () => {
       const existing = await this.getProgress(mediaId)
+      const tombstones = await this.readTombstones()
+      const tombTs = tombstones.progress.find((t) => t.id === mediaId)?.deletedAt
       const seen = new Set(existing?.seenEpisodeIds ?? [])
       for (const id of episodeIds) seen.add(id)
-      const progress: ProgressEntry = { mediaId, seenEpisodeIds: [...seen], updatedAt: Date.now() }
+      const prevTs = Math.max(existing?.updatedAt ?? -Infinity, tombTs ?? -Infinity)
+      const ts = nextTimestamp(Number.isFinite(prevTs) ? prevTs : undefined)
+      const progress: ProgressEntry = { mediaId, seenEpisodeIds: [...seen], updatedAt: ts }
       const db = await this.db()
       await db.execute('INSERT OR REPLACE INTO progress (media_id, seen) VALUES ($1, $2)', [mediaId, JSON.stringify(progress)])
       await this.clearTombstone('progress', mediaId)
@@ -158,6 +186,7 @@ export class SqliteStore implements LibraryStore {
   }
 
   async unsetSeenMany(mediaId: string, episodeIds: string[]): Promise<void> {
+    if (episodeIds.length === 0) return
     return this.withWriteLock(async () => {
       const existing = await this.getProgress(mediaId)
       if (!existing) return
@@ -166,9 +195,9 @@ export class SqliteStore implements LibraryStore {
       const db = await this.db()
       if (seen.size === 0) {
         await db.execute('DELETE FROM progress WHERE media_id = $1', [mediaId])
-        await this.putTombstone('progress', mediaId)
+        await this.putTombstone('progress', mediaId, existing.updatedAt)
       } else {
-        const progress: ProgressEntry = { mediaId, seenEpisodeIds: [...seen], updatedAt: Date.now() }
+        const progress: ProgressEntry = { mediaId, seenEpisodeIds: [...seen], updatedAt: nextTimestamp(existing.updatedAt) }
         await db.execute('INSERT OR REPLACE INTO progress (media_id, seen) VALUES ($1, $2)', [mediaId, JSON.stringify(progress)])
       }
     })
@@ -182,8 +211,14 @@ export class SqliteStore implements LibraryStore {
 
   async addHistory(media: Media, episode: Episode): Promise<void> {
     return this.withWriteLock(async () => {
-      const entry: HistoryEntry = { media, episode, openedAt: Date.now() }
       const db = await this.db()
+      const rows = await db.select<Array<{ row: string }>>('SELECT row FROM history WHERE episode_id = $1', [episode.id])
+      const existing = rows[0] ? safeParseRow(HistoryEntrySchema, rows[0].row, 'history') : undefined
+      const tombstones = await this.readTombstones()
+      const tombTs = tombstones.history.find((t) => t.id === episode.id)?.deletedAt
+      const prevTs = Math.max(existing?.openedAt ?? -Infinity, tombTs ?? -Infinity)
+      const ts = nextTimestamp(Number.isFinite(prevTs) ? prevTs : undefined)
+      const entry: HistoryEntry = { media, episode, openedAt: ts }
       await db.execute('INSERT OR REPLACE INTO history (episode_id, row) VALUES ($1, $2)', [episode.id, JSON.stringify(entry)])
       await this.clearTombstone('history', episode.id)
     })
@@ -201,13 +236,15 @@ export class SqliteStore implements LibraryStore {
   async removeHistory(episodeId: string): Promise<void> {
     return this.withWriteLock(async () => {
       const db = await this.db()
+      const rows = await db.select<Array<{ row: string }>>('SELECT row FROM history WHERE episode_id = $1', [episodeId])
+      const existing = rows[0] ? safeParseRow(HistoryEntrySchema, rows[0].row, 'history') : undefined
       await db.execute('DELETE FROM history WHERE episode_id = $1', [episodeId])
-      await this.putTombstone('history', episodeId)
+      await this.putTombstone('history', episodeId, existing?.openedAt)
     })
   }
 
   async exportJson(): Promise<string> {
-    return JSON.stringify(await this.readPayload())
+    return this.withWriteLock(async () => JSON.stringify(await this.readPayload()))
   }
 
   async importJson(json: string): Promise<void> {
@@ -219,13 +256,15 @@ export class SqliteStore implements LibraryStore {
       const mergedEntries = new Set(merged.entries.map((e) => e.media.id))
       const mergedProgress = new Set(merged.progress.map((p) => p.mediaId))
       const mergedHistory = new Set(merged.history.map((h) => h.episode.id))
+      // Persist tombstones alongside data so an interruption never resurrects
+      // deleted rows on the next sync.
+      await this.setTombstones(merged.tombstones)
       for (const e of merged.entries) await db.execute('INSERT OR REPLACE INTO library (id, meta) VALUES ($1, $2)', [e.media.id, JSON.stringify(e)])
       for (const e of current.entries) if (!mergedEntries.has(e.media.id)) await db.execute('DELETE FROM library WHERE id = $1', [e.media.id])
       for (const p of merged.progress) await db.execute('INSERT OR REPLACE INTO progress (media_id, seen) VALUES ($1, $2)', [p.mediaId, JSON.stringify(p)])
       for (const p of current.progress) if (!mergedProgress.has(p.mediaId)) await db.execute('DELETE FROM progress WHERE media_id = $1', [p.mediaId])
       for (const h of merged.history) await db.execute('INSERT OR REPLACE INTO history (episode_id, row) VALUES ($1, $2)', [h.episode.id, JSON.stringify(h)])
       for (const h of current.history) if (!mergedHistory.has(h.episode.id)) await db.execute('DELETE FROM history WHERE episode_id = $1', [h.episode.id])
-      await this.setTombstones(merged.tombstones)
     })
   }
 
@@ -248,7 +287,7 @@ export class SqliteStore implements LibraryStore {
   }
 
   // Tombstones live in the `preferences` table under a reserved key (no schema
-  // change). Map is id -> deletedAt. ponytail: never GC'd here.
+  // change). Map is id -> deletedAt.
   private async readTombstones(): Promise<SyncEdits> {
     const db = await this.db()
     const rows = await db.select<Array<{ value: string }>>('SELECT value FROM preferences WHERE key = $1', ['__app/sync.tombstones'])
@@ -260,10 +299,13 @@ export class SqliteStore implements LibraryStore {
     await db.execute('INSERT OR REPLACE INTO preferences (key, value) VALUES ($1, $2)', ['__app/sync.tombstones', JSON.stringify(t)])
   }
 
-  private async putTombstone(kind: 'entries' | 'progress' | 'history', id: string): Promise<void> {
+  private async putTombstone(kind: 'entries' | 'progress' | 'history', id: string, prevLiveTs?: number): Promise<void> {
     const t = await this.readTombstones()
+    const prevTombTs = t[kind].find((x) => x.id === id)?.deletedAt
+    const maxPrev = Math.max(prevLiveTs ?? -Infinity, prevTombTs ?? -Infinity)
+    const deletedAt = nextTimestamp(Number.isFinite(maxPrev) ? maxPrev : undefined)
     const list = t[kind].filter((x) => x.id !== id)
-    list.push({ id, deletedAt: Date.now() })
+    list.push({ id, deletedAt })
     await this.setTombstones({ ...t, [kind]: list })
   }
 
@@ -385,7 +427,7 @@ export class SqlitePreferencesApi implements PreferencesApi {
   async get<T extends PreferenceValue>(sourceId: string, key: string): Promise<T | undefined> {
     const db = await this.db()
     const rows = await db.select<Array<{ value: string }>>('SELECT value FROM preferences WHERE key = $1', [`${sourceId}/${key}`])
-    return rows[0] ? (JSON.parse(rows[0].value) as T) : undefined
+    return rows[0] ? parseJsonRow<T>(rows[0].value, 'preference') : undefined
   }
 
   async getWithDefault<T extends PreferenceValue>(sourceId: string, key: string, fallback: T): Promise<T> {

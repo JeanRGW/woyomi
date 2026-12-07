@@ -50,4 +50,15 @@ describe('sanitizeHtml', () => {
     expect(out).not.toContain('script')
     expect(out).toContain('Title')
   })
+
+  it('strips class and id attributes and hardens external links', () => {
+    const out = sanitizeHtml(
+      '<div id="root" class="fixed inset-0 z-50"><a href="https://example.com/x">ext</a><a href="#fn1">note</a></div>'
+    )
+    expect(out).not.toContain('id=')
+    expect(out).not.toContain('class=')
+    expect(out).toContain('target="_blank"')
+    expect(out).toContain('rel="noopener noreferrer"')
+    expect(out).toContain('<a href="#fn1">note</a>')
+  })
 })
