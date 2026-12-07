@@ -1,6 +1,7 @@
 package app.rgw.woyomi
 
 import android.app.Activity
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.webkit.WebResourceError
@@ -9,31 +10,76 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import org.json.JSONObject
 import org.json.JSONTokener
+import java.net.InetAddress
 
 object AndroidDomRenderer {
     @JvmStatic
     external fun onDomResult(id: Long, html: String?, error: String?)
 
+    private fun isAllowedHttpUri(uri: Uri?): Boolean {
+        val scheme = uri?.scheme?.lowercase() ?: return false
+        if (scheme != "http" && scheme != "https") return false
+        val host = uri.host?.lowercase()?.trimEnd('.') ?: return false
+        if (host.isEmpty() || host == "localhost" || host.endsWith(".localhost")) return false
+        return try {
+            val bare = host.removePrefix("[").removeSuffix("]")
+            // Only parse literal IP addresses synchronously on the UI thread;
+            // hostname DNS is already validated by the Rust caller before dispatch.
+            val isIpLiteral = bare.all { it.isDigit() || it == '.' } || bare.contains(':')
+            if (!isIpLiteral) return true
+            val addr = InetAddress.getByName(bare)
+            !(addr.isAnyLocalAddress ||
+                addr.isLoopbackAddress ||
+                addr.isLinkLocalAddress ||
+                addr.isSiteLocalAddress ||
+                addr.isMulticastAddress)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     @JvmStatic
     fun renderDom(activity: Activity, id: Long, url: String, waitFor: String?) {
         activity.runOnUiThread {
             try {
+                if (!isAllowedHttpUri(Uri.parse(url))) {
+                    onDomResult(id, null, "DOM url is not allowed")
+                    return@runOnUiThread
+                }
+
                 val webView = WebView(activity.applicationContext)
                 val settings = webView.settings
                 settings.javaScriptEnabled = true
                 settings.domStorageEnabled = true
+                settings.allowFileAccess = false
+                settings.allowContentAccess = false
+                @Suppress("DEPRECATION")
+                settings.allowFileAccessFromFileURLs = false
+                @Suppress("DEPRECATION")
+                settings.allowUniversalAccessFromFileURLs = false
                 settings.userAgentString = "woyomi/0.1 (+native)"
+
+                // Give the off-screen WebView a realistic viewport so SPAs using
+                // IntersectionObserver or responsive breakpoints still render.
+                webView.layout(0, 0, 1280, 720)
 
                 val handler = Handler(Looper.getMainLooper())
                 var completed = false
+                var snapshotStarted = false
+
+                fun cleanup() {
+                    handler.removeCallbacksAndMessages(null)
+                    try {
+                        webView.stopLoading()
+                        webView.loadUrl("about:blank")
+                        webView.destroy()
+                    } catch (_: Exception) {}
+                }
 
                 val timeoutRunnable = Runnable {
                     if (!completed) {
                         completed = true
-                        try {
-                            webView.stopLoading()
-                            webView.destroy()
-                        } catch (_: Exception) {}
+                        cleanup()
                         onDomResult(id, null, "DOM page rendering timed out")
                     }
                 }
@@ -42,20 +88,14 @@ object AndroidDomRenderer {
                 fun finishWithSuccess(html: String) {
                     if (completed) return
                     completed = true
-                    handler.removeCallbacks(timeoutRunnable)
-                    try {
-                        webView.destroy()
-                    } catch (_: Exception) {}
+                    cleanup()
                     onDomResult(id, html, null)
                 }
 
                 fun finishWithError(error: String) {
                     if (completed) return
                     completed = true
-                    handler.removeCallbacks(timeoutRunnable)
-                    try {
-                        webView.destroy()
-                    } catch (_: Exception) {}
+                    cleanup()
                     onDomResult(id, null, error)
                 }
 
@@ -64,9 +104,13 @@ object AndroidDomRenderer {
                     webView.evaluateJavascript(script) { jsonResult ->
                         if (completed) return@evaluateJavascript
                         try {
-                            val tokener = JSONTokener(jsonResult ?: "")
+                            if (jsonResult.isNullOrEmpty() || jsonResult == "null") {
+                                finishWithSuccess("")
+                                return@evaluateJavascript
+                            }
+                            val tokener = JSONTokener(jsonResult)
                             val value = tokener.nextValue()
-                            val html = if (value is String) value else jsonResult ?: ""
+                            val html = if (value is String) value else ""
                             finishWithSuccess(html)
                         } catch (e: Exception) {
                             finishWithError("evaluate DOM: ${e.message}")
@@ -92,9 +136,17 @@ object AndroidDomRenderer {
                 }
 
                 webView.webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(
+                        view: WebView?,
+                        request: WebResourceRequest?
+                    ): Boolean {
+                        return !isAllowedHttpUri(request?.url)
+                    }
+
                     override fun onPageFinished(view: WebView?, finishedUrl: String?) {
                         super.onPageFinished(view, finishedUrl)
-                        if (completed) return
+                        if (completed || snapshotStarted) return
+                        snapshotStarted = true
 
                         handler.postDelayed({
                             if (completed) return@postDelayed
