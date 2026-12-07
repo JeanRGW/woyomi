@@ -114,6 +114,24 @@ describe('mergeSyncPayload', () => {
     expect(merged.history).toEqual([])
     expect(merged.tombstones.history).toEqual([{ id: 's/1/1', deletedAt: 30 }])
   })
+
+  it('is strictly commutative on equal timestamps and keeps live rows on equal-timestamp tombstones', () => {
+    const a = payload({
+      entries: [{ ...entry('s/1', 50), status: 'reading' }],
+      progress: [{ mediaId: 's/1', seenEpisodeIds: ['e1'], updatedAt: 50 }],
+      history: [{ media: media('s/1'), episode: episode('s/1/1'), openedAt: 50 }]
+    })
+    const b = payload({
+      entries: [{ ...entry('s/1', 50), status: 'completed' }],
+      progress: [{ mediaId: 's/1', seenEpisodeIds: ['e2'], updatedAt: 50 }],
+      tombstones: { entries: [{ id: 's/1', deletedAt: 50 }], progress: [{ id: 's/1', deletedAt: 50 }], history: [{ id: 's/1/1', deletedAt: 50 }] }
+    })
+    expect(mergeSyncPayload(a, b)).toEqual(mergeSyncPayload(b, a))
+    const merged = mergeSyncPayload(a, b)
+    expect(merged.entries).toHaveLength(1)
+    expect(merged.progress).toHaveLength(1)
+    expect(merged.history).toHaveLength(1)
+  })
 })
 
 describe('MemoryStore.importJson', () => {

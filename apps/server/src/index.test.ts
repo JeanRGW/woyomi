@@ -3,7 +3,7 @@ import type { Mock } from 'vitest'
 import { accessSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { server, isPrivateTarget, mergeLibraries } from './index'
+import { server, isPrivateTarget, mergeLibraries, setDnsResolver } from './index'
 import type { LibraryEntry, SyncPayload } from '@woyomi/core'
 
 const TOKEN = 'test-sync-token'
@@ -231,11 +231,13 @@ describe('scrape proxy guardrails', () => {
   const originalScrapeToken = process.env.SCRAPE_TOKEN
 
   beforeEach(() => {
+    setDnsResolver(async () => ['93.184.216.34'])
     globalThis.fetch = vi.fn(async () => new Response('Example Domain', { status: 200 }))
     process.env.SCRAPE_ENABLED = 'true'
     delete process.env.SCRAPE_TOKEN
   })
   afterEach(() => {
+    setDnsResolver(undefined)
     globalThis.fetch = originalFetch
     process.env.SCRAPE_ENABLED = originalScrapeEnabled
     if (originalScrapeToken === undefined) delete process.env.SCRAPE_TOKEN
@@ -393,6 +395,63 @@ describe('scrape proxy guardrails', () => {
     expect(data.headers['set-cookie']).toBeUndefined()
     expect(data.headers['x-keep']).toBe('1')
   })
+
+  it('blocks extended SSRF hostnames, CGNAT, NAT64 short form, and DNS rebinding', async () => {
+    expect(isPrivateTarget(new URL('http://localhost./x'))).toBe(true)
+    expect(isPrivateTarget(new URL('http://sub.localhost/x'))).toBe(true)
+    expect(isPrivateTarget(new URL('http://100.64.0.1/x'))).toBe(true)
+    expect(isPrivateTarget(new URL('http://[fe90::1]/x'))).toBe(true)
+    expect(isPrivateTarget(new URL('http://[64:ff9b::1]/x'))).toBe(true)
+
+    setDnsResolver(async () => ['127.0.0.1'])
+    const res = await server.request('/api/scrape', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ url: 'https://rebind.example/' })
+    })
+    expect(res.status).toBe(502)
+    expect(globalThis.fetch).not.toHaveBeenCalled()
+  })
+
+  it('rejects GET with body and ignores query token on /api/scrape', async () => {
+    process.env.SCRAPE_TOKEN = 'secret'
+    const queryAuth = await server.request('/api/scrape?token=secret', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ url: 'https://example.com/' })
+    })
+    expect(queryAuth.status).toBe(401)
+
+    const badGet = await server.request('/api/scrape', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer secret' },
+      body: JSON.stringify({ url: 'https://example.com/', method: 'GET', body: 'nope' })
+    })
+    expect(badGet.status).toBe(400)
+  })
+
+  it('switches 302 POST redirect to GET and strips cookies across origins', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(null, { status: 302, headers: { location: 'https://other.example/next' } }))
+      .mockResolvedValueOnce(new Response('ok', { status: 200 }))
+    globalThis.fetch = fetchMock
+    const res = await server.request('/api/scrape', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        url: 'https://example.com/start',
+        method: 'POST',
+        body: 'payload',
+        headers: { cookie: 'sid=1', 'content-type': 'text/plain' }
+      })
+    })
+    expect(res.status).toBe(200)
+    const [, secondInit] = fetchMock.mock.calls[1]! as unknown as [string, RequestInit]
+    expect(secondInit.method).toBe('GET')
+    expect(secondInit.body).toBeUndefined()
+    expect((secondInit.headers as Record<string, string>).cookie).toBeUndefined()
+  })
 })
 
 describe('stream proxy (/api/stream)', () => {
@@ -401,6 +460,7 @@ describe('stream proxy (/api/stream)', () => {
   const originalScrapeToken = process.env.SCRAPE_TOKEN
 
   beforeEach(() => {
+    setDnsResolver(async () => ['93.184.216.34'])
     globalThis.fetch = vi.fn(async (url: string, init?: RequestInit) => {
       const h = new Headers(init?.headers)
       if (h.get('range') === 'bytes=0-0' && h.get('referer') === 'https://site/') {
@@ -412,6 +472,7 @@ describe('stream proxy (/api/stream)', () => {
     delete process.env.SCRAPE_TOKEN
   })
   afterEach(() => {
+    setDnsResolver(undefined)
     globalThis.fetch = originalFetch
     process.env.SCRAPE_ENABLED = originalScrapeEnabled
     if (originalScrapeToken === undefined) delete process.env.SCRAPE_TOKEN
@@ -468,7 +529,46 @@ describe('stream proxy (/api/stream)', () => {
     expect(sent.get('range')).toBe('bytes=0-0')
     expect(sent.get('authorization')).toBeNull()
     expect(sent.get('content-length')).toBeNull()
-    expect(init.signal).toBeUndefined()
+    expect(init.signal).toBeInstanceOf(AbortSignal)
+    expect(init.signal?.aborted).toBe(false)
+    expect(res.headers.get('x-content-type-options')).toBe('nosniff')
+    expect(res.headers.get('content-security-policy')).toContain('sandbox')
+  })
+
+  it('sanitizes active content-types, strips content-encoding, and rewrites HLS playlists', async () => {
+    ;(globalThis.fetch as Mock).mockResolvedValueOnce(
+      new Response('<svg onload=alert(1)>', {
+        status: 200,
+        headers: { 'content-type': 'image/svg+xml', 'content-encoding': 'gzip', 'content-length': '99' }
+      })
+    )
+    const svgRes = await server.request('/api/stream?url=https://v.example/bad.svg')
+    expect(svgRes.headers.get('content-type')).toBe('application/octet-stream')
+    expect(svgRes.headers.get('content-encoding')).toBeNull()
+    expect(svgRes.headers.get('content-length')).toBeNull()
+
+    const m3u8 = '#EXTM3U\n#EXT-X-MAP:URI="init.mp4"\nseg1.ts\nhttps://cdn2.v.example/seg2.ts\nhttps://other-origin.test/seg3.ts\n'
+    ;(globalThis.fetch as Mock).mockResolvedValueOnce(
+      new Response(m3u8, { status: 200, headers: { 'content-type': 'application/vnd.apple.mpegurl' } })
+    )
+    const hlsRes = await server.request('/api/stream?url=https://v.example/dir/master.m3u8&headers=%7B%22Referer%22%3A%22https%3A%2F%2Fsite%2F%22%7D')
+    const rewritten = await hlsRes.text()
+    expect(rewritten).toContain('/api/stream?url=https%3A%2F%2Fv.example%2Fdir%2Finit.mp4')
+    expect(rewritten).toContain('/api/stream?url=https%3A%2F%2Fv.example%2Fdir%2Fseg1.ts')
+    expect(rewritten).toContain('/api/stream?url=https%3A%2F%2Fcdn2.v.example%2Fseg2.ts')
+    expect(rewritten).toContain('https://other-origin.test/seg3.ts')
+    expect(rewritten).not.toContain('other-origin.test%2Fseg3.ts')
+
+    // Redirected playlist resolves relative URIs against the final redirected URL
+    const redirectedM3u8 = '#EXTM3U\nseg_redir.ts\n'
+    const redirResponse = new Response(redirectedM3u8, {
+      status: 200,
+      headers: { 'content-type': 'application/octet-stream' }
+    })
+    Object.defineProperty(redirResponse, 'url', { value: 'https://cdn.v.example/sub/final.m3u8' })
+    ;(globalThis.fetch as Mock).mockResolvedValueOnce(redirResponse)
+    const redirRes = await server.request('/api/stream?url=https://v.example/playlist')
+    expect(await redirRes.text()).toContain('/api/stream?url=https%3A%2F%2Fcdn.v.example%2Fsub%2Fseg_redir.ts')
   })
 
   it('passes the token via query', async () => {

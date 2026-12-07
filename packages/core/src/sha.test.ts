@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { sha256Hex } from './sha.js'
+import { sha256Hex, sha256HexSync } from './sha.js'
 
 const EMPTY_SHA = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
 const ABC_SHA = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'
@@ -22,5 +22,13 @@ describe('sha256Hex', () => {
     const view = backing.subarray(3, 6)
     expect(view.byteOffset).toBeGreaterThan(0)
     expect(await sha256Hex(view)).toBe(ABC_SHA)
+  })
+
+  it('pure-TS fallback matches WebCrypto for empty, ASCII, and multiblock UTF-8 inputs', async () => {
+    const encoder = new TextEncoder()
+    expect(sha256HexSync(encoder.encode(''))).toBe(EMPTY_SHA)
+    expect(sha256HexSync(encoder.encode('abc'))).toBe(ABC_SHA)
+    const multi = 'woyomi-日本語-🚀-'.repeat(20)
+    expect(sha256HexSync(encoder.encode(multi))).toBe(await sha256Hex(multi))
   })
 })

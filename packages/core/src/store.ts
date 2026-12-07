@@ -17,6 +17,14 @@ import type {
 } from './types.js'
 import { mergeSyncPayload, parseSyncPayload } from './sync-merge.js'
 
+const EMPTY_TOMBSTONES: SyncEdits = { entries: [], progress: [], history: [] }
+const TOMBSTONES_KEY = '__app/sync.tombstones'
+
+function nextTimestamp(previous?: number): number {
+  const now = Date.now()
+  return previous !== undefined && now <= previous ? previous + 1 : now
+}
+
 /** In-memory store used for tests and non-persistent scenarios. */
 export class MemoryStore implements LibraryStore {
   private entries = new Map<string, LibraryEntry>()
@@ -28,19 +36,27 @@ export class MemoryStore implements LibraryStore {
 
   async add(media: Media, status: LibraryStatus): Promise<void> {
     const prev = this.entries.get(media.id)
-    this.entries.set(media.id, { media, status, addedAt: prev?.addedAt ?? Date.now(), updatedAt: Date.now() })
+    const prevTs = Math.max(prev?.updatedAt ?? prev?.addedAt ?? -Infinity, this.tombEntries.get(media.id) ?? -Infinity)
+    const ts = nextTimestamp(Number.isFinite(prevTs) ? prevTs : undefined)
+    this.entries.set(media.id, { media, status, addedAt: prev?.addedAt ?? ts, updatedAt: ts })
     this.tombEntries.delete(media.id)
   }
 
   async updateStatus(mediaId: string, status: LibraryStatus): Promise<void> {
     const entry = this.entries.get(mediaId)
-    if (entry) this.entries.set(mediaId, { ...entry, status, updatedAt: Date.now() })
+    if (entry) {
+      const ts = nextTimestamp(entry.updatedAt ?? entry.addedAt)
+      this.entries.set(mediaId, { ...entry, status, updatedAt: ts })
+    }
   }
 
   async remove(mediaId: string): Promise<void> {
     // Removing from the library leaves progress/history intact (Aniyomi/Mihon behavior).
+    const prev = this.entries.get(mediaId)
+    const prevTs = Math.max(prev?.updatedAt ?? prev?.addedAt ?? -Infinity, this.tombEntries.get(mediaId) ?? -Infinity)
+    const ts = nextTimestamp(Number.isFinite(prevTs) ? prevTs : undefined)
     this.entries.delete(mediaId)
-    this.tombEntries.set(mediaId, Date.now())
+    this.tombEntries.set(mediaId, ts)
   }
 
   async get(mediaId: string): Promise<LibraryEntry | undefined> {
@@ -56,10 +72,13 @@ export class MemoryStore implements LibraryStore {
   }
 
   async setSeenMany(mediaId: string, episodeIds: string[]): Promise<void> {
+    if (episodeIds.length === 0) return
     const existing = this.progress.get(mediaId)
     const seen = new Set(existing?.seenEpisodeIds ?? [])
     for (const id of episodeIds) seen.add(id)
-    this.progress.set(mediaId, { mediaId, seenEpisodeIds: [...seen], updatedAt: Date.now() })
+    const prevTs = Math.max(existing?.updatedAt ?? -Infinity, this.tombProgress.get(mediaId) ?? -Infinity)
+    const ts = nextTimestamp(Number.isFinite(prevTs) ? prevTs : undefined)
+    this.progress.set(mediaId, { mediaId, seenEpisodeIds: [...seen], updatedAt: ts })
     this.tombProgress.delete(mediaId)
   }
 
@@ -68,14 +87,19 @@ export class MemoryStore implements LibraryStore {
   }
 
   async unsetSeenMany(mediaId: string, episodeIds: string[]): Promise<void> {
+    if (episodeIds.length === 0) return
     const existing = this.progress.get(mediaId)
     if (!existing) return
     const seen = new Set(existing.seenEpisodeIds)
     for (const id of episodeIds) seen.delete(id)
+    const prevTs = Math.max(existing.updatedAt, this.tombProgress.get(mediaId) ?? -Infinity)
+    const ts = nextTimestamp(prevTs)
     if (seen.size === 0) {
       this.progress.delete(mediaId)
-      this.tombProgress.set(mediaId, Date.now())
-    } else this.progress.set(mediaId, { mediaId, seenEpisodeIds: [...seen], updatedAt: Date.now() })
+      this.tombProgress.set(mediaId, ts)
+    } else {
+      this.progress.set(mediaId, { mediaId, seenEpisodeIds: [...seen], updatedAt: ts })
+    }
   }
 
   async getProgress(mediaId: string): Promise<ProgressEntry | undefined> {
@@ -83,7 +107,10 @@ export class MemoryStore implements LibraryStore {
   }
 
   async addHistory(media: Media, episode: Episode): Promise<void> {
-    this.history.set(episode.id, { media, episode, openedAt: Date.now() })
+    const existing = this.history.get(episode.id)
+    const prevTs = Math.max(existing?.openedAt ?? -Infinity, this.tombHistory.get(episode.id) ?? -Infinity)
+    const ts = nextTimestamp(Number.isFinite(prevTs) ? prevTs : undefined)
+    this.history.set(episode.id, { media, episode, openedAt: ts })
     this.tombHistory.delete(episode.id)
   }
 
@@ -92,8 +119,11 @@ export class MemoryStore implements LibraryStore {
   }
 
   async removeHistory(episodeId: string): Promise<void> {
+    const existing = this.history.get(episodeId)
+    const prevTs = Math.max(existing?.openedAt ?? -Infinity, this.tombHistory.get(episodeId) ?? -Infinity)
+    const ts = nextTimestamp(Number.isFinite(prevTs) ? prevTs : undefined)
     this.history.delete(episodeId)
-    this.tombHistory.set(episodeId, Date.now())
+    this.tombHistory.set(episodeId, ts)
   }
 
   async exportJson(): Promise<string> {
@@ -164,14 +194,36 @@ export class MemoryPreferencesApi implements PreferencesApi {
 }
 
 function indexDBOpen(name: string, version: number): IDBOpenDBRequest {
-  return (globalThis.indexedDB as IDBFactory).open(name, version)
+  if (!globalThis.indexedDB) {
+    throw new Error('IndexedDB is unavailable in this browser context')
+  }
+  return globalThis.indexedDB.open(name, version)
 }
 
 function request<T>(req: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
     req.onsuccess = () => resolve(req.result)
-    req.onerror = () => reject(req.error)
+    req.onerror = () => reject(req.error ?? new Error('IndexedDB request failed'))
   })
+}
+
+/** Resolves only when the transaction actually commits to disk; rejects on both error and abort (e.g. quota exceeded). */
+function txDone(tx: IDBTransaction): Promise<void> {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve()
+    tx.onerror = () => reject(tx.error ?? new Error('IndexedDB transaction failed'))
+    tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'))
+  })
+}
+
+function readTombstonesInTx(prefStore: IDBObjectStore): Promise<SyncEdits> {
+  return request<{ value: SyncEdits } | undefined>(prefStore.get(TOMBSTONES_KEY)).then(
+    (row) => row?.value ?? { entries: [], progress: [], history: [] }
+  )
+}
+
+function findTombstoneTs(tombstones: SyncEdits, kind: 'entries' | 'progress' | 'history', id: string): number | undefined {
+  return tombstones[kind].find((t) => t.id === id)?.deletedAt
 }
 
 /**
@@ -189,17 +241,36 @@ export class IndexedDbStore implements LibraryStore {
 
   private db(): Promise<IDBDatabase> {
     if (!this.dbPromise) {
-      this.dbPromise = new Promise((resolve, reject) => {
-        const req = indexDBOpen(this.dbName, IndexedDbStore.VERSION)
-        req.onerror = () => reject(req.error)
+      this.dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
+        let req: IDBOpenDBRequest
+        try {
+          req = indexDBOpen(this.dbName, IndexedDbStore.VERSION)
+        } catch (err) {
+          this.dbPromise = undefined
+          reject(err instanceof Error ? err : new Error(String(err)))
+          return
+        }
+        req.onerror = () => {
+          this.dbPromise = undefined
+          reject(req.error ?? new Error('failed to open IndexedDB'))
+        }
+        req.onblocked = () => {
+          this.dbPromise = undefined
+          reject(new Error('IndexedDB upgrade blocked by another tab'))
+        }
         req.onsuccess = () => {
-          // Another tab may bump the version and invalidate this handle;
-          // drop the cached promise so the next call reconnects.
-          req.result.onversionchange = () => {
-            req.result.close()
+          const database = req.result
+          // Another tab may bump the version or the OS (iOS/mobile Chrome) may
+          // forcibly close an idle handle; drop the cached promise so the next
+          // call reconnects cleanly.
+          database.onversionchange = () => {
+            database.close()
             this.dbPromise = undefined
           }
-          resolve(req.result)
+          database.onclose = () => {
+            this.dbPromise = undefined
+          }
+          resolve(database)
         }
         req.onupgradeneeded = () => {
           const db = req.result
@@ -217,7 +288,7 @@ export class IndexedDbStore implements LibraryStore {
 
   /**
    * Serializes mutations: several methods are read-modify-write across
-   * transactions (meta + tombstones), and interleaved concurrent writes would
+   * object stores (meta + tombstones), and interleaved concurrent writes would
    * lose updates.
    */
   private writeLock: Promise<unknown> = Promise.resolve()
@@ -246,28 +317,61 @@ export class IndexedDbStore implements LibraryStore {
   async add(media: Media, status: LibraryStatus): Promise<void> {
     return this.withWriteLock(async () => {
       const db = await this.db()
-      const existing = await this.get(media.id)
-      const meta: LibraryEntry = { ...existing, media, status, addedAt: existing?.addedAt ?? Date.now(), updatedAt: Date.now() }
-      await new Promise((resolve, reject) => {
-        const tx = db.transaction('library', 'readwrite')
-        tx.objectStore('library').put({ ...media, meta })
-        tx.oncomplete = () => resolve(null)
-        tx.onerror = () => reject(tx.error)
-      })
-      await this.clearTombstone('entries', media.id)
+      const tx = db.transaction(['library', 'preferences'], 'readwrite')
+      const done = txDone(tx)
+      const libStore = tx.objectStore('library')
+      const prefStore = tx.objectStore('preferences')
+      const [existingRow, tombstones] = await Promise.all([
+        request<{ meta: LibraryEntry } | undefined>(libStore.get(media.id)),
+        readTombstonesInTx(prefStore)
+      ])
+      const existing = existingRow?.meta
+      const prevTs = Math.max(
+        existing?.updatedAt ?? existing?.addedAt ?? -Infinity,
+        findTombstoneTs(tombstones, 'entries', media.id) ?? -Infinity
+      )
+      const ts = nextTimestamp(Number.isFinite(prevTs) ? prevTs : undefined)
+      const meta: LibraryEntry = { ...existing, media, status, addedAt: existing?.addedAt ?? ts, updatedAt: ts }
+      libStore.put({ id: media.id, meta })
+      const nextEntries = tombstones.entries.filter((x) => x.id !== media.id)
+      if (nextEntries.length !== tombstones.entries.length) {
+        prefStore.put({ key: TOMBSTONES_KEY, value: { ...tombstones, entries: nextEntries } })
+      }
+      await done
     })
   }
 
   async updateStatus(mediaId: string, status: LibraryStatus): Promise<void> {
-    await this.updateMeta(mediaId, (meta) => ({ ...meta, status, updatedAt: Date.now() }))
+    await this.updateMeta(mediaId, (meta) => ({
+      ...meta,
+      status,
+      updatedAt: nextTimestamp(meta.updatedAt ?? meta.addedAt)
+    }))
   }
 
   async remove(mediaId: string): Promise<void> {
     return this.withWriteLock(async () => {
       const db = await this.db()
       // Removing from the library leaves progress/history intact (Aniyomi/Mihon behavior).
-      await request(db.transaction('library', 'readwrite').objectStore('library').delete(mediaId)).then(() => undefined)
-      await this.putTombstone('entries', mediaId)
+      const tx = db.transaction(['library', 'preferences'], 'readwrite')
+      const done = txDone(tx)
+      const libStore = tx.objectStore('library')
+      const prefStore = tx.objectStore('preferences')
+      const [existingRow, tombstones] = await Promise.all([
+        request<{ meta: LibraryEntry } | undefined>(libStore.get(mediaId)),
+        readTombstonesInTx(prefStore)
+      ])
+      const existing = existingRow?.meta
+      const prevTs = Math.max(
+        existing?.updatedAt ?? existing?.addedAt ?? -Infinity,
+        findTombstoneTs(tombstones, 'entries', mediaId) ?? -Infinity
+      )
+      const ts = nextTimestamp(Number.isFinite(prevTs) ? prevTs : undefined)
+      libStore.delete(mediaId)
+      const list = tombstones.entries.filter((x) => x.id !== mediaId)
+      list.push({ id: mediaId, deletedAt: ts })
+      prefStore.put({ key: TOMBSTONES_KEY, value: { ...tombstones, entries: list } })
+      await done
     })
   }
 
@@ -287,14 +391,28 @@ export class IndexedDbStore implements LibraryStore {
   }
 
   async setSeenMany(mediaId: string, episodeIds: string[]): Promise<void> {
+    if (episodeIds.length === 0) return
     return this.withWriteLock(async () => {
       const db = await this.db()
-      const existing = await this.getProgress(mediaId)
+      const tx = db.transaction(['progress', 'preferences'], 'readwrite')
+      const done = txDone(tx)
+      const progStore = tx.objectStore('progress')
+      const prefStore = tx.objectStore('preferences')
+      const [existing, tombstones] = await Promise.all([
+        request<ProgressEntry | undefined>(progStore.get(mediaId)),
+        readTombstonesInTx(prefStore)
+      ])
       const seen = new Set(existing?.seenEpisodeIds ?? [])
       for (const id of episodeIds) seen.add(id)
-      const row: ProgressEntry = { mediaId, seenEpisodeIds: [...seen], updatedAt: Date.now() }
-      await request(db.transaction('progress', 'readwrite').objectStore('progress').put(row)).then(() => undefined)
-      await this.clearTombstone('progress', mediaId)
+      const prevTs = Math.max(existing?.updatedAt ?? -Infinity, findTombstoneTs(tombstones, 'progress', mediaId) ?? -Infinity)
+      const ts = nextTimestamp(Number.isFinite(prevTs) ? prevTs : undefined)
+      const row: ProgressEntry = { mediaId, seenEpisodeIds: [...seen], updatedAt: ts }
+      progStore.put(row)
+      const nextProgress = tombstones.progress.filter((x) => x.id !== mediaId)
+      if (nextProgress.length !== tombstones.progress.length) {
+        prefStore.put({ key: TOMBSTONES_KEY, value: { ...tombstones, progress: nextProgress } })
+      }
+      await done
     })
   }
 
@@ -303,17 +421,34 @@ export class IndexedDbStore implements LibraryStore {
   }
 
   async unsetSeenMany(mediaId: string, episodeIds: string[]): Promise<void> {
+    if (episodeIds.length === 0) return
     return this.withWriteLock(async () => {
       const db = await this.db()
-      const existing = await this.getProgress(mediaId)
-      if (!existing) return
+      const tx = db.transaction(['progress', 'preferences'], 'readwrite')
+      const done = txDone(tx)
+      const progStore = tx.objectStore('progress')
+      const prefStore = tx.objectStore('preferences')
+      const [existing, tombstones] = await Promise.all([
+        request<ProgressEntry | undefined>(progStore.get(mediaId)),
+        readTombstonesInTx(prefStore)
+      ])
+      if (!existing) {
+        await done
+        return
+      }
       const seen = new Set(existing.seenEpisodeIds)
       for (const id of episodeIds) seen.delete(id)
-      const store = db.transaction('progress', 'readwrite').objectStore('progress')
+      const prevTs = Math.max(existing.updatedAt, findTombstoneTs(tombstones, 'progress', mediaId) ?? -Infinity)
+      const ts = nextTimestamp(prevTs)
       if (seen.size === 0) {
-        await request(store.delete(mediaId)).then(() => undefined)
-        await this.putTombstone('progress', mediaId)
-      } else await request(store.put({ mediaId, seenEpisodeIds: [...seen], updatedAt: Date.now() })).then(() => undefined)
+        progStore.delete(mediaId)
+        const list = tombstones.progress.filter((x) => x.id !== mediaId)
+        list.push({ id: mediaId, deletedAt: ts })
+        prefStore.put({ key: TOMBSTONES_KEY, value: { ...tombstones, progress: list } })
+      } else {
+        progStore.put({ mediaId, seenEpisodeIds: [...seen], updatedAt: ts })
+      }
+      await done
     })
   }
 
@@ -322,17 +457,25 @@ export class IndexedDbStore implements LibraryStore {
     return request<ProgressEntry | undefined>(db.transaction('progress', 'readonly').objectStore('progress').get(mediaId))
   }
 
-  private async listProgress(): Promise<ProgressEntry[]> {
-    const db = await this.db()
-    return request<ProgressEntry[]>(db.transaction('progress', 'readonly').objectStore('progress').getAll())
-  }
-
   async addHistory(media: Media, episode: Episode): Promise<void> {
     return this.withWriteLock(async () => {
       const db = await this.db()
-      const row = { key: episode.id, media, episode, openedAt: Date.now() }
-      await request(db.transaction('history', 'readwrite').objectStore('history').put(row)).then(() => undefined)
-      await this.clearTombstone('history', episode.id)
+      const tx = db.transaction(['history', 'preferences'], 'readwrite')
+      const done = txDone(tx)
+      const histStore = tx.objectStore('history')
+      const prefStore = tx.objectStore('preferences')
+      const [existing, tombstones] = await Promise.all([
+        request<{ openedAt: number } | undefined>(histStore.get(episode.id)),
+        readTombstonesInTx(prefStore)
+      ])
+      const prevTs = Math.max(existing?.openedAt ?? -Infinity, findTombstoneTs(tombstones, 'history', episode.id) ?? -Infinity)
+      const ts = nextTimestamp(Number.isFinite(prevTs) ? prevTs : undefined)
+      histStore.put({ key: episode.id, media, episode, openedAt: ts })
+      const nextHistory = tombstones.history.filter((x) => x.id !== episode.id)
+      if (nextHistory.length !== tombstones.history.length) {
+        prefStore.put({ key: TOMBSTONES_KEY, value: { ...tombstones, history: nextHistory } })
+      }
+      await done
     })
   }
 
@@ -347,95 +490,100 @@ export class IndexedDbStore implements LibraryStore {
   async removeHistory(episodeId: string): Promise<void> {
     return this.withWriteLock(async () => {
       const db = await this.db()
-      await request(db.transaction('history', 'readwrite').objectStore('history').delete(episodeId)).then(() => undefined)
-      await this.putTombstone('history', episodeId)
+      const tx = db.transaction(['history', 'preferences'], 'readwrite')
+      const done = txDone(tx)
+      const histStore = tx.objectStore('history')
+      const prefStore = tx.objectStore('preferences')
+      const [existing, tombstones] = await Promise.all([
+        request<{ openedAt: number } | undefined>(histStore.get(episodeId)),
+        readTombstonesInTx(prefStore)
+      ])
+      const prevTs = Math.max(existing?.openedAt ?? -Infinity, findTombstoneTs(tombstones, 'history', episodeId) ?? -Infinity)
+      const ts = nextTimestamp(Number.isFinite(prevTs) ? prevTs : undefined)
+      histStore.delete(episodeId)
+      const list = tombstones.history.filter((x) => x.id !== episodeId)
+      list.push({ id: episodeId, deletedAt: ts })
+      prefStore.put({ key: TOMBSTONES_KEY, value: { ...tombstones, history: list } })
+      await done
     })
   }
 
   async exportJson(): Promise<string> {
-    return JSON.stringify(await this.snapshot())
+    return this.withWriteLock(async () => JSON.stringify(await this.snapshot()))
   }
 
   async importJson(json: string): Promise<void> {
     return this.withWriteLock(async () => {
       const incoming = parseSyncPayload(json)
-      const current = await this.snapshot()
-      const merged = mergeSyncPayload(current, incoming)
       const db = await this.db()
+      // Perform read-merge-write across all 4 stores in a single atomic transaction
+      // so concurrent tabs or quota failures can never leave partial state.
+      const tx = db.transaction(['library', 'progress', 'history', 'preferences'], 'readwrite')
+      const done = txDone(tx)
+      const ls = tx.objectStore('library')
+      const ps = tx.objectStore('progress')
+      const hs = tx.objectStore('history')
+      const prefs = tx.objectStore('preferences')
+      const [libRows, progressRows, histRows, tombRow] = await Promise.all([
+        request<Array<{ meta: LibraryEntry }>>(ls.getAll()),
+        request<ProgressEntry[]>(ps.getAll()),
+        request<Array<{ media: Media; episode: Episode; openedAt: number }>>(hs.getAll()),
+        request<{ value: SyncEdits } | undefined>(prefs.get(TOMBSTONES_KEY))
+      ])
+      const current: SyncPayload = {
+        version: 1,
+        entries: libRows.map((r) => r.meta).sort((a, b) => b.addedAt - a.addedAt),
+        progress: progressRows,
+        history: histRows.map((r) => ({ media: r.media, episode: r.episode, openedAt: r.openedAt })).sort((a, b) => b.openedAt - a.openedAt),
+        tombstones: tombRow?.value ?? { ...EMPTY_TOMBSTONES }
+      }
+      const merged = mergeSyncPayload(current, incoming)
       const mergedEntries = new Set(merged.entries.map((e) => e.media.id))
       const mergedProgress = new Set(merged.progress.map((p) => p.mediaId))
       const mergedHistory = new Set(merged.history.map((h) => h.episode.id))
-      await new Promise((resolve, reject) => {
-        const tx = db.transaction(['library', 'progress', 'history'], 'readwrite')
-        const ls = tx.objectStore('library')
-        const ps = tx.objectStore('progress')
-        const hs = tx.objectStore('history')
-        for (const e of current.entries) if (!mergedEntries.has(e.media.id)) ls.delete(e.media.id)
-        for (const p of current.progress) if (!mergedProgress.has(p.mediaId)) ps.delete(p.mediaId)
-        for (const h of current.history) if (!mergedHistory.has(h.episode.id)) hs.delete(h.episode.id)
-        for (const e of merged.entries) ls.put({ ...e.media, meta: e })
-        for (const p of merged.progress) ps.put(p)
-        for (const h of merged.history) hs.put({ key: h.episode.id, ...h })
-        tx.oncomplete = () => resolve(null)
-        tx.onerror = () => reject(tx.error)
-        tx.onabort = () => reject(tx.error)
-      })
-      await this.setTombstones(merged.tombstones)
+      for (const e of current.entries) if (!mergedEntries.has(e.media.id)) ls.delete(e.media.id)
+      for (const p of current.progress) if (!mergedProgress.has(p.mediaId)) ps.delete(p.mediaId)
+      for (const h of current.history) if (!mergedHistory.has(h.episode.id)) hs.delete(h.episode.id)
+      for (const e of merged.entries) ls.put({ id: e.media.id, meta: e })
+      for (const p of merged.progress) ps.put(p)
+      for (const h of merged.history) hs.put({ key: h.episode.id, ...h })
+      prefs.put({ key: TOMBSTONES_KEY, value: merged.tombstones })
+      await done
     })
   }
 
   private async snapshot(): Promise<SyncPayload> {
+    const db = await this.db()
+    const tx = db.transaction(['library', 'progress', 'history', 'preferences'], 'readonly')
+    const [libRows, progressRows, histRows, tombRow] = await Promise.all([
+      request<Array<{ meta: LibraryEntry }>>(tx.objectStore('library').getAll()),
+      request<ProgressEntry[]>(tx.objectStore('progress').getAll()),
+      request<Array<{ media: Media; episode: Episode; openedAt: number }>>(tx.objectStore('history').getAll()),
+      request<{ value: SyncEdits } | undefined>(tx.objectStore('preferences').get(TOMBSTONES_KEY))
+    ])
     return {
       version: 1,
-      entries: await this.list(),
-      progress: await this.listProgress(),
-      history: await this.listHistory(),
-      tombstones: await this.readTombstones()
+      entries: libRows.map((r) => r.meta).sort((a, b) => b.addedAt - a.addedAt),
+      progress: progressRows,
+      history: histRows.map((r) => ({ media: r.media, episode: r.episode, openedAt: r.openedAt })).sort((a, b) => b.openedAt - a.openedAt),
+      tombstones: tombRow?.value ?? { entries: [], progress: [], history: [] }
     }
   }
 
   private async updateMeta(mediaId: string, updater: (meta: LibraryEntry) => LibraryEntry): Promise<void> {
     return this.withWriteLock(async () => {
-      const meta = await this.get(mediaId)
-      if (!meta) return
       const db = await this.db()
-      return request(db.transaction('library', 'readwrite').objectStore('library').put({ ...meta.media, meta: updater(meta) })).then(() => undefined)
-    })
-  }
-
-  // Tombstones persist in the `preferences` object store under a reserved key
-  // (reuses the DB handle + schema, no migration). The map is id -> deletedAt.
-  // ponytail: tombstones are never GC'd here. Add pruning when they measurably grow.
-  private async readTombstones(): Promise<SyncEdits> {
-    const db = await this.db()
-    const row = await request<{ value: SyncEdits } | undefined>(db.transaction('preferences', 'readonly').objectStore('preferences').get('__app/sync.tombstones'))
-    return (
-      row?.value ?? {
-        entries: [],
-        progress: [],
-        history: []
+      const tx = db.transaction('library', 'readwrite')
+      const done = txDone(tx)
+      const libStore = tx.objectStore('library')
+      const row = await request<{ meta: LibraryEntry } | undefined>(libStore.get(mediaId))
+      if (!row?.meta) {
+        await done
+        return
       }
-    )
-  }
-
-  private async setTombstones(t: SyncEdits): Promise<void> {
-    const db = await this.db()
-    await request(db.transaction('preferences', 'readwrite').objectStore('preferences').put({ key: '__app/sync.tombstones', value: t })).then(
-      () => undefined
-    )
-  }
-
-  private async putTombstone(kind: 'entries' | 'progress' | 'history', id: string): Promise<void> {
-    const t = await this.readTombstones()
-    const list = t[kind].filter((x) => x.id !== id)
-    list.push({ id, deletedAt: Date.now() })
-    await this.setTombstones({ ...t, [kind]: list })
-  }
-
-  private async clearTombstone(kind: 'entries' | 'progress' | 'history', id: string): Promise<void> {
-    const t = await this.readTombstones()
-    const list = t[kind].filter((x) => x.id !== id)
-    if (list.length !== t[kind].length) await this.setTombstones({ ...t, [kind]: list })
+      libStore.put({ id: mediaId, meta: updater(row.meta) })
+      await done
+    })
   }
 }
 
@@ -457,12 +605,18 @@ export class IndexedDbMediaPageCache implements MediaPageCache {
 
   async save(mediaId: string, page: CachedMediaPage): Promise<void> {
     const db = await this.db()
-    await request(db.transaction('mediaPages', 'readwrite').objectStore('mediaPages').put({ id: mediaId, page })).then(() => undefined)
+    const tx = db.transaction('mediaPages', 'readwrite')
+    const done = txDone(tx)
+    tx.objectStore('mediaPages').put({ id: mediaId, page })
+    await done
   }
 
   async remove(mediaId: string): Promise<void> {
     const db = await this.db()
-    await request(db.transaction('mediaPages', 'readwrite').objectStore('mediaPages').delete(mediaId)).then(() => undefined)
+    const tx = db.transaction('mediaPages', 'readwrite')
+    const done = txDone(tx)
+    tx.objectStore('mediaPages').delete(mediaId)
+    await done
   }
 }
 
@@ -483,12 +637,18 @@ export class IndexedDbPluginStore implements PluginStore {
 
   async save(bundle: PluginStoredBundle): Promise<void> {
     const db = await this.db()
-    return request(db.transaction('plugins', 'readwrite').objectStore('plugins').put(bundle)).then(() => undefined)
+    const tx = db.transaction('plugins', 'readwrite')
+    const done = txDone(tx)
+    tx.objectStore('plugins').put(bundle)
+    await done
   }
 
   async remove(id: string): Promise<void> {
     const db = await this.db()
-    return request(db.transaction('plugins', 'readwrite').objectStore('plugins').delete(id)).then(() => undefined)
+    const tx = db.transaction('plugins', 'readwrite')
+    const done = txDone(tx)
+    tx.objectStore('plugins').delete(id)
+    await done
   }
 }
 
@@ -510,8 +670,9 @@ export class IndexedDbPreferencesApi implements PreferencesApi {
 
   async set(sourceId: string, key: string, value: PreferenceValue): Promise<void> {
     const db = await this.db()
-    return request(db.transaction('preferences', 'readwrite').objectStore('preferences').put({ key: `${sourceId}/${key}`, value })).then(
-      () => undefined
-    )
+    const tx = db.transaction('preferences', 'readwrite')
+    const done = txDone(tx)
+    tx.objectStore('preferences').put({ key: `${sourceId}/${key}`, value })
+    await done
   }
 }
