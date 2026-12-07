@@ -4,13 +4,24 @@ export const MediaTypeSchema = z.enum(['manga', 'anime', 'novel', 'movie', 'seri
 export const MediaStatusSchema = z.enum(['ongoing', 'completed', 'hiatus', 'cancelled'])
 export const LibraryStatusSchema = z.enum(['reading', 'plan', 'completed', 'dropped', 'paused'])
 
+/** Restricts plugin-supplied media/stream URLs to http(s) schemes. */
+export const HttpUrlSchema = z
+  .string()
+  .url()
+  .refine((u) => /^https?:\/\//i.test(u), { message: 'must use http or https' })
+
+const OptionalHttpUrlSchema = z
+  .union([HttpUrlSchema, z.literal('')])
+  .transform((value) => (value === '' ? undefined : value))
+  .optional()
+
 export const MediaSchema = z.object({
   id: z.string(),
   title: z.string(),
   altTitles: z.array(z.string()).optional(),
   type: MediaTypeSchema,
   status: MediaStatusSchema.optional(),
-  coverUrl: z.string().optional(),
+  coverUrl: OptionalHttpUrlSchema,
   coverHeaders: z.record(z.string()).optional(),
   synopsis: z.string().optional(),
   tags: z.array(z.string()).optional(),
@@ -24,23 +35,41 @@ export const EpisodeSchema = z.object({
   season: z.number().optional(),
   title: z.string().optional(),
   publishedAt: z.string().optional(),
-  imageUrl: z.string().optional(),
+  imageUrl: OptionalHttpUrlSchema,
   lang: z.string().optional(),
   mediaId: z.string()
 })
 
 export const ChapterContentSchema = z.discriminatedUnion('type', [
-  z.object({ type: z.literal('pages'), images: z.array(z.string()), headers: z.record(z.string()).optional() }),
+  z.object({ type: z.literal('pages'), images: z.array(HttpUrlSchema), headers: z.record(z.string()).optional() }),
   z.object({ type: z.literal('text'), html: z.string() })
 ])
 
 export const StreamSourceSchema = z.object({
-  url: z.string(),
+  url: HttpUrlSchema,
   kind: z.enum(['hls', 'mp4', 'dash']),
   quality: z.string().optional(),
   audio: z.string().optional(),
   headers: z.record(z.string()).optional()
 })
+
+/** Shape of plugin fetch options crossing the worker boundary. */
+export const FetchInitSchema = z.object({
+  method: z.enum(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE']).optional(),
+  headers: z.record(z.string()).optional(),
+  body: z.string().optional(),
+  mode: z.enum(['text', 'dom']).optional(),
+  waitFor: z.string().optional(),
+  redirect: z.enum(['follow', 'manual']).optional()
+})
+
+const PreferenceScalarSchema = z.union([z.string(), z.number().finite(), z.boolean()])
+export const PreferenceValueSchema = z.union([
+  PreferenceScalarSchema,
+  z.array(z.string()),
+  z.array(z.number().finite()),
+  z.array(z.boolean())
+])
 
 /** Shape of the native fetch_url command's response, validated at the IPC boundary. */
 export const FetchResultSchema = z.object({
@@ -93,7 +122,7 @@ export const SyncEditsSchema = z.object({
  * payloads stay loadable; unknown fields are stripped.
  */
 export const SyncPayloadSchema = z.object({
-  version: z.number().default(1),
+  version: z.literal(1).default(1),
   entries: z.array(LibraryEntrySchema).default([]),
   progress: z.array(ProgressEntrySchema).default([]),
   history: z.array(HistoryEntrySchema).default([]),
@@ -111,13 +140,38 @@ export const SourcePrefSchema = z
   })
   .superRefine((pref, ctx) => {
     if (pref.defaultValue === undefined) return
-    const isArray = Array.isArray(pref.defaultValue)
-    if ((pref.type === 'multi') !== isArray) {
+    if (pref.type === 'multi') {
+      if (!Array.isArray(pref.defaultValue)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `defaultValue for 'multi' pref must be an array`
+        })
+      }
+      return
+    }
+    if (pref.type === 'boolean') {
+      if (typeof pref.defaultValue !== 'boolean') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `defaultValue for 'boolean' pref must be a boolean`
+        })
+      }
+      return
+    }
+    if (typeof pref.defaultValue !== 'string') {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
-        message: `defaultValue for '${pref.type}' pref must be ${pref.type === 'multi' ? 'an array' : 'a scalar'}`
+        message: `defaultValue for '${pref.type}' pref must be a string`
       })
     }
+  })
+
+/** Single safe filename — blocks directory traversal in `manifest.entry`. */
+const SafeEntryFilenameSchema = z
+  .string()
+  .regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/, 'entry must be a plain filename without path separators')
+  .refine((value) => value !== '.' && value !== '..' && !value.includes('..'), {
+    message: 'entry must not contain traversal segments'
   })
 
 export const PluginManifestSchema = z.object({
@@ -129,7 +183,7 @@ export const PluginManifestSchema = z.object({
   nsfw: z.boolean().optional(),
   description: z.string().optional(),
   mediaTypes: z.array(MediaTypeSchema),
-  entry: z.string(),
+  entry: SafeEntryFilenameSchema,
   sourceIds: z.array(z.string()),
   prefs: z.array(SourcePrefSchema).optional()
 })

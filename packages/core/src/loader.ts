@@ -14,19 +14,23 @@ const REGISTER_KEY = '__media_plugin_register'
  * by unit/smoke fixtures.
  */
 export function loadBundle(code: string): PluginRegistration {
-  let captured: PluginRegistration | undefined
+  const captured: PluginRegistration[] = []
+  const globals = globalThis as Record<string, unknown>
+  const prev = globals[REGISTER_KEY]
 
   const register = (registration: PluginRegistration) => {
-    captured = registration
+    captured.push(registration)
   }
 
   try {
-    (globalThis as Record<string, unknown>)[REGISTER_KEY] = register
+    globals[REGISTER_KEY] = register
     // eslint-disable-next-line no-new-func
     new Function(code)()
-    return captured ?? fail('plugin did not register')
+    if (captured.length !== 1) fail('plugin did not register exactly once')
+    return captured[0]!
   } finally {
-    delete (globalThis as Record<string, unknown>)[REGISTER_KEY]
+    if (prev === undefined) delete globals[REGISTER_KEY]
+    else globals[REGISTER_KEY] = prev
   }
 }
 

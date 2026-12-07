@@ -43,8 +43,29 @@ export interface SourceResults {
  * ponytail: naive fixed-rate limiter. Per-source token bucket if a source
  * publishes a real rate limit.
  */
+function canonicalInitKey(init: FetchInit | undefined): string {
+  if (!init) return '{}'
+  const sortedHeaders = init.headers
+    ? Object.keys(init.headers)
+        .sort()
+        .map((k) => [k, init.headers![k]])
+    : undefined
+  try {
+    return JSON.stringify({
+      method: (init.method ?? 'GET').toUpperCase(),
+      headers: sortedHeaders,
+      body: init.body,
+      mode: init.mode,
+      waitFor: init.waitFor,
+      redirect: init.redirect
+    })
+  } catch {
+    return String(Date.now())
+  }
+}
+
 export class ThrottledFetch {
-  private lastCall = 0
+  private nextSlot = 0
   private inflight: Map<string, Promise<FetchResult>> = new Map()
 
   constructor(
@@ -53,18 +74,32 @@ export class ThrottledFetch {
   ) {}
 
   async call(key: string, url: string, init?: FetchInit): Promise<FetchResult> {
-    const cacheKey = `${key}\u0000${url}\u0000${JSON.stringify(init ?? {})}`
-    const existing = this.inflight.get(cacheKey)
-    if (existing) return existing
+    const method = (init?.method ?? 'GET').toUpperCase()
+    const isIdempotent = method === 'GET' || method === 'HEAD'
+    const cacheKey = isIdempotent ? `${key}\u0000${url}\u0000${canonicalInitKey(init)}` : undefined
+
+    if (cacheKey) {
+      const existing = this.inflight.get(cacheKey)
+      if (existing) return existing
+    }
+
+    // Reserve a slot synchronously so concurrent calls to different URLs
+    // space out by `minIntervalMs` instead of waking up in a burst.
+    const now = Date.now()
+    const scheduled = Math.max(now, this.nextSlot)
+    this.nextSlot = scheduled + this.minIntervalMs
+    const wait = scheduled - now
 
     const promise = (async () => {
-      const wait = this.minIntervalMs - (Date.now() - this.lastCall)
       if (wait > 0) await new Promise((r) => setTimeout(r, wait))
-      this.lastCall = Date.now()
       return this.inner(url, init)
-    })().finally(() => this.inflight.delete(cacheKey))
+    })().finally(() => {
+      if (cacheKey && this.inflight.get(cacheKey) === promise) {
+        this.inflight.delete(cacheKey)
+      }
+    })
 
-    this.inflight.set(cacheKey, promise)
+    if (cacheKey) this.inflight.set(cacheKey, promise)
     return promise
   }
 }
@@ -141,12 +176,14 @@ export class Engine {
     const sources = [...this.sources.values()].filter((s) => this.opts.canSearch?.(s.id) ?? true)
     await Promise.all(
       sources.map(async (s) => {
+        let result: SourceResults
         try {
           const r = await s.search(this.ctxFor(s.id), query, page)
-          onSource({ sourceId: s.id, sourceName: s.name, page, hasNextPage: r.hasNextPage, items: r.items })
+          result = { sourceId: s.id, sourceName: s.name, page, hasNextPage: r.hasNextPage, items: r.items }
         } catch (e) {
-          onSource({ sourceId: s.id, sourceName: s.name, page, hasNextPage: false, items: [], error: String(e) })
+          result = { sourceId: s.id, sourceName: s.name, page, hasNextPage: false, items: [], error: String(e) }
         }
+        onSource(result)
       })
     )
   }

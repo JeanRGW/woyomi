@@ -1,7 +1,8 @@
 import { build } from 'esbuild'
-import { createHash } from 'node:crypto'
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { createHash, randomUUID } from 'node:crypto'
+import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
+import vm from 'node:vm'
 import type { PluginManifest } from '@woyomi/core'
 import { API_VERSION, validateManifest } from '@woyomi/core'
 
@@ -15,6 +16,48 @@ export interface BuildOptions {
 }
 
 const REGISTER_KEY = '__media_plugin_register'
+const REQUIRED_SOURCE_METHODS = ['search', 'getMedia', 'getEpisodes'] as const
+const CONTENT_SOURCE_METHODS = ['getChapterContent', 'getStreams'] as const
+const BUILD_EVAL_TIMEOUT_MS = 5_000
+
+interface CapturedRegistration {
+  manifest: unknown
+  sources?: unknown
+}
+
+function validateSources(sources: unknown, expectedIds: string[]): void {
+  if (!Array.isArray(sources) || sources.length === 0) {
+    throw new Error('plugin registration must export a non-empty sources array')
+  }
+  const seen = new Set<string>()
+  for (const item of sources) {
+    if (!item || typeof item !== 'object') {
+      throw new Error('plugin source entry must be an object')
+    }
+    const source = item as Record<string, unknown>
+    if (typeof source.id !== 'string' || source.id.length === 0) {
+      throw new Error('plugin source is missing a valid id')
+    }
+    if (seen.has(source.id)) {
+      throw new Error(`plugin registered duplicate source id: ${source.id}`)
+    }
+    seen.add(source.id)
+    for (const method of REQUIRED_SOURCE_METHODS) {
+      if (typeof source[method] !== 'function') {
+        throw new Error(`source ${source.id} is missing required method ${method}()`)
+      }
+    }
+    if (!CONTENT_SOURCE_METHODS.some((method) => typeof source[method] === 'function')) {
+      throw new Error(`source ${source.id} must implement getChapterContent() or getStreams()`)
+    }
+  }
+  const expectedSet = new Set(expectedIds)
+  if (expectedSet.size !== seen.size || [...seen].some((id) => !expectedSet.has(id))) {
+    throw new Error(
+      `manifest.sourceIds [${expectedIds.join(', ')}] does not match registered sources [${[...seen].join(', ')}]`
+    )
+  }
+}
 
 /**
  * Bundles a plugin's src/index.ts into a self-contained IIFE that registers
@@ -23,7 +66,8 @@ const REGISTER_KEY = '__media_plugin_register'
  *
  * The plugin's index.ts is responsible for calling the register global; esbuild
  * just bundles its imports into one IIFE. The bundle is evaluated once here (in
- * Node) to sanity-check it and to capture the manifest for the sidecar file.
+ * an isolated Node `vm` context with a timeout) to sanity-check it and to
+ * capture the manifest for the sidecar file.
  */
 export async function buildPlugin(opts: BuildOptions): Promise<{ pluginJs: string; manifest: PluginManifest; sha256: string }> {
   const root = resolve(opts.root)
@@ -45,21 +89,24 @@ export async function buildPlugin(opts: BuildOptions): Promise<{ pluginJs: strin
   const code = result.outputFiles[0]?.text
   if (!code) throw new Error('esbuild produced no output')
 
-  // Evaluate the bundle in-process to capture + validate the registration.
-  // Trusted-input boundary: plugin sources are first-party here (the app
-  // installs third-party bundles in a Web Worker sandbox instead). Keep this
-  // eval to build-time manifest capture only.
-  const captured: { manifest: unknown }[] = []
-  const prev = (globalThis as Record<string, unknown>)[REGISTER_KEY]
-  ;(globalThis as Record<string, unknown>)[REGISTER_KEY] = (reg: { manifest: unknown }) => captured.push(reg)
+  const captured: CapturedRegistration[] = []
+  const sandbox: Record<string, unknown> = {
+    console,
+    URL,
+    URLSearchParams,
+    TextEncoder,
+    TextDecoder,
+    atob,
+    btoa,
+    [REGISTER_KEY]: (reg: CapturedRegistration) => captured.push(reg)
+  }
+  sandbox.globalThis = sandbox
+  sandbox.self = sandbox
+  const context = vm.createContext(sandbox)
   try {
-    // eslint-disable-next-line no-new-func
-    new Function(code)()
+    vm.runInContext(code, context, { timeout: BUILD_EVAL_TIMEOUT_MS, filename: 'plugin.bundle.js' })
   } catch (e) {
     throw new Error(`plugin bundle failed to evaluate: ${String(e)}`, { cause: e })
-  } finally {
-    if (prev === undefined) delete (globalThis as Record<string, unknown>)[REGISTER_KEY]
-    else (globalThis as Record<string, unknown>)[REGISTER_KEY] = prev
   }
 
   if (captured.length !== 1) throw new Error('plugin did not register exactly once during build')
@@ -67,6 +114,7 @@ export async function buildPlugin(opts: BuildOptions): Promise<{ pluginJs: strin
   if (manifest.apiVersion !== API_VERSION) {
     throw new Error(`plugin targets apiVersion ${manifest.apiVersion}, runtime is ${API_VERSION}`)
   }
+  validateSources(captured[0]!.sources, manifest.sourceIds)
 
   const finalManifest: PluginManifest = {
     ...manifest,
@@ -84,8 +132,13 @@ export async function buildPlugin(opts: BuildOptions): Promise<{ pluginJs: strin
   return { pluginJs: code, manifest: finalManifest, sha256 }
 }
 
-async function writeAtomic(path: string, data: string): Promise<void> {
-  const tmp = `${path}.tmp`
-  await writeFile(tmp, data)
-  await rename(tmp, path)
+export async function writeAtomic(path: string, data: string): Promise<void> {
+  const tmp = `${path}.tmp-${process.pid}-${randomUUID()}`
+  try {
+    await writeFile(tmp, data)
+    await rename(tmp, path)
+  } catch (error) {
+    await unlink(tmp).catch(() => undefined)
+    throw error
+  }
 }

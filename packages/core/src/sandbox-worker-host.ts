@@ -10,6 +10,51 @@ import {
 
 const REGISTER_KEY = '__media_plugin_register'
 
+/** Ambient same-origin Web Worker APIs that untrusted plugin bundles must not access directly. */
+const BLOCKED_WORKER_GLOBALS = [
+  'indexedDB',
+  'fetch',
+  'XMLHttpRequest',
+  'WebSocket',
+  'EventSource',
+  'caches',
+  'BroadcastChannel',
+  'importScripts',
+  'Worker',
+  'SharedWorker'
+] as const
+
+function lockdownWorkerGlobals(): void {
+  const g = globalThis as Record<string, unknown>
+  for (const name of BLOCKED_WORKER_GLOBALS) {
+    try {
+      Object.defineProperty(g, name, {
+        value: undefined,
+        writable: false,
+        configurable: false
+      })
+    } catch {
+      try {
+        g[name] = undefined
+      } catch {
+        // Non-writable host property; best effort.
+      }
+    }
+  }
+  const nav = g.navigator as Record<string, unknown> | undefined
+  if (nav && typeof nav === 'object') {
+    try {
+      Object.defineProperty(nav, 'storage', {
+        value: undefined,
+        writable: false,
+        configurable: false
+      })
+    } catch {
+      // Ignore if navigator.storage is non-configurable.
+    }
+  }
+}
+
 /**
  * Runs inside a plugin Web Worker. Receives `{type:'load'}` with the bundle
  * code, evals it to capture the registration, then serves `{type:'call'}`
@@ -25,17 +70,39 @@ export interface PluginWorkerHostDeps {
   onMessage?(handler: (msg: MainToWorker) => void): void
   /** a DOM parser to expose to plugins (the app injects linkedom's DOMParser) */
   domParser?: unknown
+  /**
+   * Lock down dangerous ambient worker globals (`indexedDB`, `fetch`, etc.)
+   * before evaluating plugin code. Defaults to `true` when running inside a
+   * real worker (no injected `post`/`onMessage` test seam).
+   */
+  lockdownGlobals?: boolean
 }
 
 export function runPluginWorkerHost(deps: PluginWorkerHostDeps = {}): void {
-  const post = deps.post ?? ((msg: WorkerToMain) => (globalThis as unknown as { postMessage(m: unknown): void }).postMessage(msg))
-  const onMessage = deps.onMessage ?? ((handler: (msg: MainToWorker) => void) => {
-    ;(globalThis as unknown as { onmessage: ((ev: { data: MainToWorker }) => void) | null }).onmessage = (ev) => handler(ev.data)
-  })
+  const hostGlobal = globalThis as unknown as {
+    postMessage?: (m: unknown) => void
+    onmessage?: ((ev: { data: MainToWorker }) => void) | null
+  }
+  const nativePostMessage = typeof hostGlobal.postMessage === 'function' ? hostGlobal.postMessage.bind(globalThis) : undefined
+  const post =
+    deps.post ??
+    ((msg: WorkerToMain) => {
+      if (!nativePostMessage) throw new Error('worker postMessage unavailable')
+      nativePostMessage(msg)
+    })
+  const onMessage =
+    deps.onMessage ??
+    ((handler: (msg: MainToWorker) => void) => {
+      hostGlobal.onmessage = (ev) => handler(ev.data)
+    })
+
+  const shouldLockdown = deps.lockdownGlobals ?? (!deps.post && !deps.onMessage)
+  if (shouldLockdown) lockdownWorkerGlobals()
 
   if (deps.domParser) (globalThis as Record<string, unknown>).DOMParser = deps.domParser
 
   let registration: PluginRegistration | undefined
+  let loaded = false
   let nextCid = 1
   const pending = new Map<number, { resolve(value: unknown): void; reject(error: unknown): void; timer: ReturnType<typeof setTimeout> }>()
 
@@ -59,7 +126,13 @@ export function runPluginWorkerHost(deps: PluginWorkerHostDeps = {}): void {
         },
         timer
       })
-      post({ type: 'req', cid, sourceId, op, args })
+      try {
+        post({ type: 'req', cid, sourceId, op, args })
+      } catch (e) {
+        clearTimeout(timer)
+        pending.delete(cid)
+        reject(e)
+      }
     })
   }
 
@@ -87,6 +160,11 @@ export function runPluginWorkerHost(deps: PluginWorkerHostDeps = {}): void {
 
   onMessage((msg) => {
     if (msg.type === 'load') {
+      if (loaded) {
+        post({ type: 'loadError', message: 'plugin worker already loaded' })
+        return
+      }
+      loaded = true
       try {
         const captured: PluginRegistration[] = []
         const prev = (globalThis as Record<string, unknown>)[REGISTER_KEY]

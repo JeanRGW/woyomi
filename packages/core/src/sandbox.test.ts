@@ -279,4 +279,92 @@ globalThis.__media_plugin_register({
     expect(r.title).toBe('d')
     expect(transports).toHaveLength(2)
   })
+
+  it('rejects a forged second ready message instead of overwriting manifest.id', async () => {
+    const transports: Array<SandboxTransport & { crash(): void; send(m: unknown): void }> = []
+    const { sandbox, ctx } = await loadSandbox(transports)
+
+    transports[0]!.send({
+      type: 'ready',
+      manifest: {
+        id: 'victim',
+        name: 'Victim',
+        version: '1.0.0',
+        apiVersion: API_VERSION,
+        mediaTypes: ['manga'],
+        entry: 'victim.plugin.js',
+        sourceIds: ['victim']
+      },
+      sources: []
+    })
+
+    expect(sandbox.manifest.id).toBe('test')
+    // Crashed by protocol violation; next call relaunches cleanly under 'test'
+    await sandbox.sources[0]!.getMedia(null as never, '7')
+    expect(ctx.prefsCalls).toEqual([['test', 'label']])
+  })
+
+  it('serializes concurrent calls across crash+relaunch without hitting an uninitialized worker', async () => {
+    const transports: Array<SandboxTransport & { crash(): void; send(m: unknown): void }> = []
+    const { sandbox } = await loadSandbox(transports)
+    transports[0]!.crash()
+
+    const [a, b] = await Promise.all([
+      sandbox.sources[0]!.getMedia(null as never, '1'),
+      sandbox.sources[0]!.getMedia(null as never, '2')
+    ])
+    expect(a.id).toBe('test/1')
+    expect(b.id).toBe('test/2')
+    expect(transports).toHaveLength(2)
+  })
+
+  it('terminates a wedged worker on call timeout and fails on load timeout', async () => {
+    let terminated = 0
+    await expect(
+      loadPluginSandbox({
+        code: TEST_PLUGIN,
+        ctx: makeCtx(),
+        loadTimeoutMs: 25,
+        createTransport: () => ({
+          post: () => {},
+          onMessage: () => {},
+          onError: () => {},
+          terminate: () => {
+            terminated += 1
+          }
+        })
+      })
+    ).rejects.toThrow('load timed out')
+    expect(terminated).toBeGreaterThan(0)
+
+    const hangingPlugin = `
+globalThis.__media_plugin_register({
+  manifest: { id: 'hang', name: 'Hang', version: '1.0.0', apiVersion: ${API_VERSION}, mediaTypes: ['manga'], entry: 'hang.plugin.js', sourceIds: ['hang'] },
+  sources: [{
+    id: 'hang', name: 'Hang', mediaTypes: ['manga'],
+    search: () => new Promise(() => {}),
+    getMedia: () => new Promise(() => {}),
+    getEpisodes: () => new Promise(() => {}),
+    getChapterContent: () => new Promise(() => {})
+  }]
+})`
+    let callTerminated = 0
+    const sb = await loadPluginSandbox({
+      code: hangingPlugin,
+      ctx: makeCtx(),
+      callTimeoutMs: 25,
+      createTransport: () => {
+        const inner = makeFakeTransport()
+        return {
+          ...inner,
+          terminate: () => {
+            callTerminated += 1
+            inner.terminate()
+          }
+        }
+      }
+    })
+    await expect(sb.sources[0]!.getMedia(null as never, '1')).rejects.toThrow('timed out')
+    expect(callTerminated).toBe(1)
+  })
 })

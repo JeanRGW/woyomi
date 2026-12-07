@@ -11,14 +11,15 @@ export async function fetchJson<T>(
   url: string,
   init?: Parameters<FetchFn>[1]
 ): Promise<T> {
+  const method = (init?.method ?? 'GET').toUpperCase()
   const res = await fetch(url, init)
   if (res.status < 200 || res.status >= 300) {
-    throw new Error(`GET ${url} -> HTTP ${res.status}`)
+    throw new Error(`${method} ${url} -> HTTP ${res.status}`)
   }
   try {
     return JSON.parse(res.body) as T
   } catch {
-    throw new Error(`GET ${url} -> response is not valid JSON`)
+    throw new Error(`${method} ${url} -> response is not valid JSON`)
   }
 }
 
