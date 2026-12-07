@@ -58,7 +58,9 @@ const removedRetentionMs = 10 * 60 * 1000
 const maxAssetAttempts = 3
 
 function isTransientDownloadError(message: string): boolean {
-  if (/download removed|cancelled|invalid url|private targets|404|403|401|410/i.test(message)) return false
+  if (/download removed|cancelled|invalid url|private targets|\bHTTP (?:401|403|404|410)\b/i.test(message)) {
+    return false
+  }
   return /HTTP 5\d\d|HTTP 429|HTTP 408|download failed:|read download:|truncated|stalled|timed out/i.test(message)
 }
 
@@ -80,8 +82,8 @@ export class DownloadManager {
     const records = await this.store.list()
     for (const record of records) {
       if (record.state === 'downloading') {
-        const resetVideo = record.kind === 'mp4' ? { downloadedBytes: 0 } : {}
-        await this.save({ ...record, ...resetVideo, state: 'queued', totalBytes: undefined })
+        const resetBytes = record.kind === 'mp4' || record.completedAssets === 0 ? { downloadedBytes: 0 } : {}
+        await this.save({ ...record, ...resetBytes, state: 'queued', totalBytes: undefined })
       }
     }
     // Best-effort startup sweep of .part leftovers in known directories.
@@ -420,7 +422,7 @@ export class DownloadManager {
           throw new Error('download stalled: no progress')
         }
         const changed = downloadedBytes !== lastSavedBytes || totalBytes !== lastSavedTotal
-        if (changed && (lastSavedAt === 0 || now - lastSavedAt >= progressPersistIntervalMs)) {
+        if (record.kind === 'mp4' && changed && (lastSavedAt === 0 || now - lastSavedAt >= progressPersistIntervalMs)) {
           record = await this.save({ ...record, downloadedBytes, totalBytes })
           lastSavedBytes = downloadedBytes
           lastSavedTotal = totalBytes

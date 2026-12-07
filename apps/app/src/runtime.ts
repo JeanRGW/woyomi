@@ -90,21 +90,32 @@ export function playableStreamUrl(stream: { url: string; headers?: Record<string
   return Promise.resolve(proxiedHref(stream.url, stream.headers) ?? stream.url)
 }
 
+const MULTI_PART_SLDS = new Set(['ac', 'co', 'com', 'edu', 'gob', 'gov', 'mil', 'net', 'nom', 'org'])
+
+function registrableSiteKey(hostname: string): string | undefined {
+  const host = hostname.toLowerCase().replace(/\.+$/, '')
+  if (!host || /^(\d+\.){3}\d+$/.test(host) || host.includes(':')) return undefined
+  const parts = host.split('.')
+  if (parts.length < 2) return undefined
+  const tld = parts[parts.length - 1] ?? ''
+  const sld = parts[parts.length - 2] ?? ''
+  if (parts.length >= 3 && tld.length === 2 && MULTI_PART_SLDS.has(sld)) {
+    return parts.slice(-3).join('.')
+  }
+  return parts.slice(-2).join('.')
+}
+
 /**
  * True when two HTTP(S) URLs belong to the same origin OR same registrable site
- * (e.g. `api.example.com` and `cdn1.example.com`). Keeps multi-CDN segment hosts
- * routed through the proxy while never leaking headers to unrelated origins.
+ * (e.g. `api.example.com` and `cdn1.example.com`, or `a.site.co.uk` and
+ * `b.site.co.uk`). Keeps multi-CDN segment hosts routed through the proxy
+ * while never leaking headers to unrelated origins.
  */
 function isSameSiteUrl(candidate: URL, reference: URL): boolean {
   if (candidate.origin === reference.origin) return true
-  const a = candidate.hostname.toLowerCase()
-  const b = reference.hostname.toLowerCase()
-  const isIp = (h: string) => /^(\d+\.){3}\d+$/.test(h) || h.includes(':')
-  if (isIp(a) || isIp(b)) return false
-  const partsA = a.split('.')
-  const partsB = b.split('.')
-  if (partsA.length < 2 || partsB.length < 2) return false
-  return partsA.slice(-2).join('.') === partsB.slice(-2).join('.')
+  const siteA = registrableSiteKey(candidate.hostname)
+  const siteB = registrableSiteKey(reference.hostname)
+  return siteA !== undefined && siteA === siteB
 }
 
 function unescapeXmlAttr(value: string): string {
@@ -199,7 +210,19 @@ export function rewriteHlsPlaylist(playlist: string, proxiedPlaylistUrl: string)
   } catch {
     return playlist
   }
+  let basePath = ''
+  try {
+    basePath = new URL(proxiedPlaylistUrl, 'http://localhost').pathname
+  } catch {
+    basePath = ''
+  }
+  const isAlreadyProxied = (uri: string): boolean => {
+    if (uri.startsWith(`${base}?`)) return true
+    if (basePath && uri.startsWith(`${basePath}?`)) return true
+    return /^\/t\/[^/]+\/stream\?/.test(uri) || /^\/api\/stream\?/.test(uri)
+  }
   const wrap = (uri: string): string => {
+    if (isAlreadyProxied(uri)) return uri
     let absolute = uri
     if (!/^[a-z][a-z0-9+.-]*:/i.test(uri)) {
       try {
@@ -789,11 +812,13 @@ async function initRuntime(): Promise<AppRuntime> {
             registerPlugin(sandbox, 'external')
             previousSandbox?.terminate()
             replaceInstalled((m) => m.set(plugin.id, manifest.version))
-            await applyPersistedPluginToggles(plugin.id)
           } catch (e) {
             sandbox.terminate()
             throw e
           }
+          await applyPersistedPluginToggles(plugin.id).catch((err) => {
+            console.warn('failed to apply persisted plugin toggles:', err)
+          })
         })
       }
     }

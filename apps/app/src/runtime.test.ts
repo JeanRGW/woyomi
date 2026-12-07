@@ -124,4 +124,23 @@ data:application/vnd.apple.mpegurl;base64,QUJD`
     expect(out).toContain(wrapped('https://cdn1.akumast.net/seg/1.ts'))
     expect(out).toContain('https://other.test/2.ts')
   })
+
+  it('does not treat distinct multi-part ccTLD domains as same-site', () => {
+    const proxiedUk = `http://127.0.0.1:5123/stream?url=${encodeURIComponent('https://api.sitea.co.uk/master.m3u8')}&headers=${HEADERS}`
+    const master = '#EXTM3U\nhttps://cdn.sitea.co.uk/1.ts\nhttps://cdn.siteb.co.uk/2.ts'
+    const out = rewriteHlsPlaylist(master, proxiedUk)
+    expect(out).toContain(wrapped('https://cdn.sitea.co.uk/1.ts'))
+    expect(out).toContain('\nhttps://cdn.siteb.co.uk/2.ts')
+  })
+
+  it('keeps server-rewritten or native-proxy URIs untouched (no double-wrapping)', () => {
+    const serverProxied = `https://proxy.example/api/stream?url=${encodeURIComponent(REAL_HLS)}&token=secret`
+    const master =
+      '#EXTM3U\n' +
+      '#EXT-X-MAP:URI="/api/stream?url=https%3A%2F%2Fakumast.net%2Fi%2Finit.mp4&token=secret"\n' +
+      '/api/stream?url=https%3A%2F%2Fakumast.net%2Fi%2F1.ts&token=secret\n' +
+      'http://127.0.0.1:5123/t/tok/stream?url=https%3A%2F%2Fakumast.net%2Fi%2F2.ts'
+    const out = rewriteHlsPlaylist(master, serverProxied)
+    expect(out).toBe(master)
+  })
 })
