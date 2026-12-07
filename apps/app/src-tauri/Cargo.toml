@@ -18,13 +18,11 @@ tauri-build = { version = "=2.6.3", features = [] }
 # vendored runtime must not silently desync from a floating tauri release.
 # See vendor/VENDOR.md.
 tauri = { version = "=2.11.5", features = [] }
-tauri-plugin-opener = "2"
-tauri-plugin-fs = "2"
 tauri-plugin-sql = { version = "2", features = ["sqlite"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "charset", "blocking"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "sync", "time"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "charset"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "net", "sync", "time"] }
 sha2 = "0.10"
 http = "1"
 url = "2"
