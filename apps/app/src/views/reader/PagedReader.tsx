@@ -23,7 +23,7 @@ import {
 } from './reader-nav'
 import { useTouchGestures } from './pinch'
 import { ReaderImage } from './ImagePage'
-import { ignoreReaderKey } from './reader-keyboard'
+import { ignoreReaderKey, isExternalDirectImageUrl } from './reader-keyboard'
 import { ChapterClosureCard } from './ChapterClosureCard'
 
 const DOUBLE_TAP_MS = 200
@@ -133,11 +133,14 @@ export function PagedReader({
     const imgs = preloadIndices.map((idx) => {
       const img = new Image()
       const src = images[idx]
-      if (src) img.src = src
+      if (src) {
+        if (isExternalDirectImageUrl(src)) img.referrerPolicy = 'no-referrer'
+        img.src = src
+      }
       return img
     })
     return () => {
-      for (const img of imgs) img.src = ''
+      for (const img of imgs) img.removeAttribute('src')
     }
   }, [view.readingEnd, page, total, images])
 

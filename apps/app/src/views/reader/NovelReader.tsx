@@ -318,7 +318,13 @@ export function NovelReader({
       const href = anchor.getAttribute('href') ?? ''
       e.preventDefault()
       if (href.startsWith('#')) {
-        const fragment = decodeURIComponent(href.slice(1))
+        const rawFragment = href.slice(1)
+        let fragment = rawFragment
+        try {
+          fragment = decodeURIComponent(rawFragment)
+        } catch {
+          // keep raw fragment when `%` escapes are malformed
+        }
         if (fragment && articleRef.current) {
           const dest = articleRef.current.querySelector(`[name="${CSS.escape(fragment)}"]`)
           dest?.scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth' })

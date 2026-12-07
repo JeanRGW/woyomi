@@ -358,7 +358,42 @@ export function PlayerControls({ state, actions }: { state: PlayerControlsState;
   const t = useT()
   const timelineScrubbingRef = useRef(false)
   const scrubValueRef = useRef<number | undefined>(undefined)
+  const scrubCleanupRef = useRef<(() => void) | undefined>(undefined)
+
+  useEffect(() => () => scrubCleanupRef.current?.(), [])
+
   if (state.locked) return <LockedChrome state={state} actions={actions} />
+
+  const finishScrub = (fallbackValue?: number) => {
+    scrubCleanupRef.current?.()
+    scrubCleanupRef.current = undefined
+    if (!timelineScrubbingRef.current) return
+    timelineScrubbingRef.current = false
+    const target = scrubValueRef.current ?? fallbackValue
+    scrubValueRef.current = undefined
+    if (target !== undefined && Number.isFinite(target)) actions.seekTo(target)
+  }
+
+  const cancelScrub = () => {
+    scrubCleanupRef.current?.()
+    scrubCleanupRef.current = undefined
+    if (!timelineScrubbingRef.current) return
+    timelineScrubbingRef.current = false
+    scrubValueRef.current = undefined
+    actions.cancelSeekPreview()
+  }
+
+  const attachGlobalScrubEnd = () => {
+    scrubCleanupRef.current?.()
+    const onEnd = () => finishScrub()
+    const onCancel = () => cancelScrub()
+    window.addEventListener('pointerup', onEnd)
+    window.addEventListener('pointercancel', onCancel)
+    scrubCleanupRef.current = () => {
+      window.removeEventListener('pointerup', onEnd)
+      window.removeEventListener('pointercancel', onCancel)
+    }
+  }
 
   const seekSpan = state.seekEnd - state.seekStart
   const timelineValue = state.canSeek ? Math.min(state.seekEnd, Math.max(state.seekStart, state.currentTime)) : 0
@@ -440,6 +475,7 @@ export function PlayerControls({ state, actions }: { state: PlayerControlsState;
                   timelineScrubbingRef.current = true
                   const target = Number(event.currentTarget.value)
                   scrubValueRef.current = target
+                  attachGlobalScrubEnd()
                   actions.previewSeek(target)
                 }}
                 onChange={(event) => {
@@ -448,32 +484,11 @@ export function PlayerControls({ state, actions }: { state: PlayerControlsState;
                   if (timelineScrubbingRef.current) actions.previewSeek(target)
                   else actions.seekTo(target)
                 }}
-                onPointerUp={(event) => {
-                  if (!timelineScrubbingRef.current) return
-                  timelineScrubbingRef.current = false
-                  const target = scrubValueRef.current ?? Number(event.currentTarget.value)
-                  scrubValueRef.current = undefined
-                  actions.seekTo(target)
-                }}
-                onTouchEnd={(event) => {
-                  if (!timelineScrubbingRef.current) return
-                  timelineScrubbingRef.current = false
-                  const target = scrubValueRef.current ?? Number(event.currentTarget.value)
-                  scrubValueRef.current = undefined
-                  actions.seekTo(target)
-                }}
-                onPointerCancel={() => {
-                  timelineScrubbingRef.current = false
-                  scrubValueRef.current = undefined
-                  actions.cancelSeekPreview()
-                }}
-                onKeyUp={(event) => {
-                  if (!timelineScrubbingRef.current) return
-                  timelineScrubbingRef.current = false
-                  const target = scrubValueRef.current ?? Number(event.currentTarget.value)
-                  scrubValueRef.current = undefined
-                  actions.seekTo(target)
-                }}
+                onPointerUp={(event) => finishScrub(Number(event.currentTarget.value))}
+                onTouchEnd={(event) => finishScrub(Number(event.currentTarget.value))}
+                onPointerCancel={cancelScrub}
+                onBlur={() => finishScrub()}
+                onKeyUp={(event) => finishScrub(Number(event.currentTarget.value))}
                 aria-label={t('player.timeline')}
                 aria-valuetext={formatTime(state.currentTime, state.duration)}
                 className="player-timeline min-w-0 flex-1 touch-none"

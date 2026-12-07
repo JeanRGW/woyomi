@@ -136,7 +136,11 @@ function ReaderSession({ runtime, sourceId, mediaId, episodeId }: { runtime: App
           }
           if (!mergedById.has(record.episode.id)) mergedById.set(record.episode.id, record.episode)
           setMedia(cached?.media ?? record.media)
-          setEpisodes([...mergedById.values()])
+          const mergedEpisodes = [...mergedById.values()]
+          if (!cached?.episodes || cached.episodes.length <= 1) {
+            mergedEpisodes.sort((a, b) => (a.season ?? 0) - (b.season ?? 0) || a.number - b.number)
+          }
+          setEpisodes(mergedEpisodes)
           setSeen(new Set(prog?.seenEpisodeIds ?? []))
           await recordOpen(runtime, record.media, record.episode)
         } catch {

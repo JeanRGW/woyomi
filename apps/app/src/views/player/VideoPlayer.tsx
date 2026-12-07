@@ -455,7 +455,8 @@ export function VideoPlayer({
 
   useEffect(() => {
     if (!prefsLoaded) return
-    if (selectionInitializedRef.current) {
+    const currentValid = localUrl || (streams.length > 0 && !!streams[selectedStreamIndex])
+    if (selectionInitializedRef.current && currentValid) {
       setSelectionReady(true)
       return
     }
@@ -473,11 +474,18 @@ export function VideoPlayer({
       // quality preference doubles as the provider/quality stream label.
       if (!streams.some((stream) => stream.audio?.trim())) {
         const preferredIndex = getStreamLabels(streams).findIndex((label) => label === prefs.preferredQuality)
-        if (preferredIndex >= 0) setSelectedStreamIndex(preferredIndex)
+        if (preferredIndex >= 0) {
+          setSelectedStreamIndex(preferredIndex)
+          setSelectionReady(true)
+          return
+        }
+      }
+      if (!localUrl && streams.length > 0 && !streams[selectedStreamIndex]) {
+        setSelectedStreamIndex(0)
       }
     }
     setSelectionReady(true)
-  }, [prefsLoaded, prefs.preferredAudio, prefs.preferredQuality, streams, localUrl])
+  }, [prefsLoaded, prefs.preferredAudio, prefs.preferredQuality, streams, localUrl, selectedStreamIndex])
 
   useEffect(() => {
     if (prefsLoaded) enterAndroidPlayerMode(prefs.autoRotate)
@@ -602,6 +610,9 @@ export function VideoPlayer({
       }
     }
     const restorePlayback = () => {
+      const root = rootRef.current
+      if (root) setCanUseFullscreen(canUsePlayerFullscreen(root, video))
+      setCanUsePiP(canUsePictureInPicture(video))
       const timelineDuration = syncTimeline()
       syncNativeSubtitleTracks()
       const pending = pendingPlaybackRef.current
@@ -651,7 +662,7 @@ export function VideoPlayer({
       setFatalError(undefined)
     }
     const onPause = () => {
-      if (!rebuildingRef.current) playIntentRef.current = false
+      if (!rebuildingRef.current && video.currentSrc) playIntentRef.current = false
       setPaused(true)
       setBuffering(false)
       savePosition()
@@ -926,7 +937,7 @@ export function VideoPlayer({
       const pageVisibleOrPip = document.visibilityState === 'visible' || isInPictureInPicture(video)
       const shouldPlay =
         playIntentRef.current
-        && !video.paused
+        && (!loadSettledRef.current || !video.paused)
         && !video.ended
         && (!video.seeking || stuckSeeking)
         && pageVisibleOrPip
@@ -1353,7 +1364,6 @@ export function VideoPlayer({
       if (dashObjectUrl) URL.revokeObjectURL(dashObjectUrl)
       rebuildingRef.current = true
       try {
-        video.pause()
         video.removeAttribute('src')
         video.load()
       } finally {

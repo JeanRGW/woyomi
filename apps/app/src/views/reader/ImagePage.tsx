@@ -1,23 +1,9 @@
 import { useEffect, useState, type CSSProperties } from 'react'
 import { useT } from '../../i18n'
+import { isExternalDirectImageUrl } from './reader-keyboard'
 
 const AUTO_RETRY_LIMIT = 1
 const AUTO_RETRY_DELAY_MS = 700
-
-function isLocalProxyOrOffline(url: string): boolean {
-  return /^http:\/\/127\.0\.0\.1:\d+\/t\//.test(url) || url.includes('/api/stream?')
-}
-
-function withRetryParam(src: string, attempt: number): string {
-  if (attempt <= 0 || !/^https?:/i.test(src) || isLocalProxyOrOffline(src)) return src
-  try {
-    const parsed = new URL(src)
-    parsed.searchParams.set('_woyomi_retry', String(attempt))
-    return parsed.toString()
-  } catch {
-    return src
-  }
-}
 
 /**
  * Page image with automatic transient retry + inline error + tap-to-retry
@@ -77,13 +63,12 @@ export function ReaderImage({
     )
   }
 
-  const effectiveSrc = withRetryParam(src, attempt)
-  const externalDirect = /^https?:/i.test(src) && !isLocalProxyOrOffline(src)
+  const externalDirect = isExternalDirectImageUrl(src)
 
   return (
     <img
       key={`${src}:${attempt}`}
-      src={effectiveSrc}
+      src={src}
       alt={alt}
       loading={eager ? 'eager' : 'lazy'}
       decoding="async"

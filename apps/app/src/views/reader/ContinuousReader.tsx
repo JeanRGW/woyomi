@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { Episode } from '@woyomi/core'
 import type { PageSeekRequest, PageView } from './reader-nav'
 import { useT } from '../../i18n'
@@ -53,8 +53,9 @@ export function ContinuousReader({
   const targetPage = Math.max(0, Math.min(initialPage, total - 1))
 
   const containerRef = useRef<HTMLDivElement>(null)
-  const ratiosRef = useRef(new Map<number, number>()) // file page -> width/height
-  const [, setRatioVersion] = useState(0)
+  const ratiosRef = useRef(new Map<number, number>()) // latest natural width/height
+  const appliedRatiosRef = useRef(new Map<number, number>()) // last committed DOM width/height
+  const [ratioVersion, setRatioVersion] = useState(0)
   const ratioFlushRaf = useRef<number | null>(null)
   const [activePage, setActivePage] = useState(targetPage)
   const [restored, setRestored] = useState(targetPage <= 0)
@@ -79,6 +80,32 @@ export function ContinuousReader({
       if (ratioFlushRaf.current !== null) cancelAnimationFrame(ratioFlushRaf.current)
     }
   }, [])
+
+  // Compensate scrollTop synchronously right after updated aspectRatio values
+  // commit to the DOM, keeping reading position stable without CSS scroll-anchoring races.
+  useLayoutEffect(() => {
+    const el = containerRef.current
+    if (!el) return
+    let totalDelta = 0
+    for (const [pageIdx, nextRatio] of ratiosRef.current) {
+      const prevRatio = appliedRatiosRef.current.get(pageIdx) ?? DEFAULT_PAGE_RATIO
+      if (Math.abs(nextRatio - prevRatio) < 0.005) {
+        appliedRatiosRef.current.set(pageIdx, nextRatio)
+        continue
+      }
+      const wrapper = el.querySelector<HTMLElement>(`[data-page="${pageIdx}"]`)
+      if (wrapper && wrapper.offsetTop < el.scrollTop + 4) {
+        const colWidth = wrapper.clientWidth
+        if (colWidth > 0) {
+          totalDelta += colWidth / nextRatio - colWidth / prevRatio
+        }
+      }
+      appliedRatiosRef.current.set(pageIdx, nextRatio)
+    }
+    if (Math.abs(totalDelta) > 1) {
+      el.scrollTop = Math.max(0, el.scrollTop + totalDelta)
+    }
+  }, [ratioVersion, stripWidth])
 
   // Restore directly to the placeholder slot for `targetPage` without forcing
   // pages 0..targetPage to eager-load simultaneously.
@@ -186,8 +213,8 @@ export function ContinuousReader({
     <div
       ref={containerRef}
       tabIndex={0}
-      className="flex h-full min-h-0 flex-col overflow-x-hidden overflow-y-auto overscroll-contain"
-      style={{ touchAction: 'pan-y' }}
+      className="relative flex h-full min-h-0 flex-col overflow-x-hidden overflow-y-auto overscroll-contain"
+      style={{ touchAction: 'pan-y', overflowAnchor: 'none' }}
       onClick={onToggleChrome}
     >
       <div className="mx-auto flex flex-col items-stretch gap-1.5" style={sizing}>
@@ -212,27 +239,12 @@ export function ContinuousReader({
                     if (img.naturalHeight <= 0) return
                     const nextRatio = img.naturalWidth / img.naturalHeight
                     const prevRatio = ratiosRef.current.get(i) ?? DEFAULT_PAGE_RATIO
-                    if (Math.abs(nextRatio - prevRatio) < 0.005) {
-                      ratiosRef.current.set(i, nextRatio)
-                      return
-                    }
-                    // Compensate scrollTop when an image above the viewport changes
-                    // height from its estimated placeholder so reading position stays stable.
-                    const el = containerRef.current
-                    const wrapper = img.parentElement
-                    if (el && wrapper && wrapper.offsetTop + wrapper.offsetHeight < el.scrollTop + 4) {
-                      const colWidth = wrapper.clientWidth
-                      if (colWidth > 0) {
-                        const oldH = colWidth / prevRatio
-                        const newH = colWidth / nextRatio
-                        const delta = newH - oldH
-                        if (Math.abs(delta) > 1) {
-                          el.scrollTop = Math.max(0, el.scrollTop + delta)
-                        }
-                      }
-                    }
                     ratiosRef.current.set(i, nextRatio)
-                    scheduleRatioFlush()
+                    if (Math.abs(nextRatio - prevRatio) >= 0.005) {
+                      scheduleRatioFlush()
+                    } else {
+                      appliedRatiosRef.current.set(i, nextRatio)
+                    }
                   }}
                 />
               )}
