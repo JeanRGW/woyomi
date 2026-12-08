@@ -19,6 +19,12 @@ describe('translate', () => {
     expect(translate('en', 'media.episodeCount', { count: 0 })).toBe('0 episodes')
     expect(translate('en', 'settings.pluginOptions', { count: 1 })).toBe('Options from 1 plugin')
     expect(translate('en', 'settings.pluginOptions', { count: 2 })).toBe('Options from 2 plugins')
+    expect(translate('en', 'store.updatedAllToast', { count: 1 })).toBe('Updated 1 plugin')
+    expect(translate('pt', 'store.updatedAllToast', { count: 1 })).toBe('1 plugin atualizado')
+  })
+
+  it('performs single-pass interpolation so parameter values are not re-expanded', () => {
+    expect(translate('en', 'store.installedMessage', { name: '{version}', version: '2.0.0' })).toBe('Installed {version} 2.0.0')
   })
 })
 

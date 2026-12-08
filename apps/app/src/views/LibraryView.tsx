@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { LibraryEntry, LibraryStatus, MediaType } from '@woyomi/core'
 import type { AppRuntime } from '../runtime'
 import { useT } from '../i18n'
 import { libraryStatusFilterKey, mediaTypeLabelKey } from '../i18n/messages'
 import {
+  Banner,
   Btn,
   Chip,
   EmptyState,
@@ -19,27 +20,44 @@ import { Icon } from '../icons'
 import { navigate } from '../App'
 
 const STATUSES: LibraryStatus[] = ['reading', 'plan', 'completed', 'dropped', 'paused']
+const STATUS_SORT_ORDER: Record<LibraryStatus, number> = {
+  reading: 0,
+  plan: 1,
+  paused: 2,
+  completed: 3,
+  dropped: 4
+}
 type SortOption = 'updated' | 'title' | 'status'
 
 export function LibraryView({ runtime }: { runtime: AppRuntime }) {
   const t = useT()
   const [entries, setEntries] = useState<LibraryEntry[]>([])
   const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
   const [filter, setFilter] = useState<LibraryStatus | 'all'>('all')
   const [typeFilter, setTypeFilter] = useState<MediaType | 'all'>('all')
   const [searchQuery, setSearchQuery] = useState('')
   const [sortBy, setSortBy] = useState<SortOption>('updated')
+  const seqRef = useRef(0)
 
   const refresh = useCallback(async () => {
+    const seq = ++seqRef.current
+    setError('')
     try {
-      setEntries(await runtime.store.list())
+      const list = await runtime.store.list()
+      if (seqRef.current === seq) setEntries(list)
+    } catch (e) {
+      if (seqRef.current === seq) setError(e instanceof Error ? e.message : String(e))
     } finally {
-      setLoading(false)
+      if (seqRef.current === seq) setLoading(false)
     }
   }, [runtime])
 
   useEffect(() => {
-    refresh()
+    void refresh()
+    return () => {
+      seqRef.current += 1
+    }
   }, [refresh])
 
   const counts = useMemo(
@@ -77,7 +95,9 @@ export function LibraryView({ runtime }: { runtime: AppRuntime }) {
     if (sortBy === 'title') {
       list = [...list].sort((a, b) => a.media.title.localeCompare(b.media.title))
     } else if (sortBy === 'status') {
-      list = [...list].sort((a, b) => a.status.localeCompare(b.status))
+      list = [...list].sort(
+        (a, b) => STATUS_SORT_ORDER[a.status] - STATUS_SORT_ORDER[b.status] || a.media.title.localeCompare(b.media.title)
+      )
     }
 
     return list
@@ -117,14 +137,14 @@ export function LibraryView({ runtime }: { runtime: AppRuntime }) {
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder={t('library.searchPlaceholder')}
-              className="min-h-9 pl-9 pr-8 text-sm"
+              className="min-h-9 w-full pl-9 pr-8 text-base md:text-sm"
             />
             {searchQuery && (
               <button
                 type="button"
                 onClick={() => setSearchQuery('')}
                 aria-label={t('common.close')}
-                className="absolute right-2.5 top-1/2 grid size-5 -translate-y-1/2 cursor-pointer place-items-center rounded-full text-muted hover:bg-surface-3 hover:text-fg"
+                className="touch-target absolute right-2 top-1/2 grid size-6 -translate-y-1/2 cursor-pointer place-items-center rounded-full text-muted hover:bg-surface-3 hover:text-fg"
               >
                 <Icon name="clear" size={14} />
               </button>
@@ -135,6 +155,7 @@ export function LibraryView({ runtime }: { runtime: AppRuntime }) {
             <div className="no-scrollbar flex gap-1.5 overflow-x-auto py-1">
               <button
                 type="button"
+                aria-pressed={typeFilter === 'all'}
                 onClick={() => setTypeFilter('all')}
                 className={`min-h-8 cursor-pointer rounded-lg px-2.5 text-xs font-semibold transition-colors ${
                   typeFilter === 'all' ? 'bg-surface-3 text-fg' : 'text-muted hover:bg-surface-2 hover:text-fg'
@@ -146,6 +167,7 @@ export function LibraryView({ runtime }: { runtime: AppRuntime }) {
                 <button
                   key={type}
                   type="button"
+                  aria-pressed={typeFilter === type}
                   onClick={() => setTypeFilter(type)}
                   className={`min-h-8 cursor-pointer rounded-lg px-2.5 text-xs font-semibold capitalize transition-colors ${
                     typeFilter === type ? 'bg-surface-3 text-fg' : 'text-muted hover:bg-surface-2 hover:text-fg'
@@ -163,7 +185,7 @@ export function LibraryView({ runtime }: { runtime: AppRuntime }) {
               value={sortBy}
               onChange={(e) => setSortBy(e.target.value as SortOption)}
               aria-label={t('library.sort')}
-              className="min-h-9 px-2.5 text-xs font-semibold"
+              className="min-h-9 px-2.5 text-base font-semibold md:text-xs"
             >
               <option value="updated">{t('library.sortUpdated')}</option>
               <option value="title">{t('library.sortTitle')}</option>
@@ -171,6 +193,17 @@ export function LibraryView({ runtime }: { runtime: AppRuntime }) {
             </SelectInput>
           </div>
         </div>
+      )}
+
+      {error && (
+        <Banner tone="error">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span>{error}</span>
+            <Btn variant="ghost" className="min-h-8 px-2.5 text-xs" onClick={() => void refresh()}>
+              {t('common.retry')}
+            </Btn>
+          </div>
+        </Banner>
       )}
 
       {loading && entries.length === 0 ? (

@@ -1,4 +1,3 @@
-@import url('https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&display=swap');
 @import 'tailwindcss';
 
 @theme {
@@ -12,8 +11,8 @@
   --color-line: oklch(0.275 0.035 262);
   --color-line-soft: oklch(0.225 0.03 262);
   --color-fg: oklch(0.94 0.008 262);
-  --color-muted: oklch(0.66 0.025 262);
-  --color-faint: oklch(0.5 0.02 262);
+  --color-muted: oklch(0.71 0.024 262);
+  --color-faint: oklch(0.63 0.02 262);
 
   /* #0874FF */
   --color-accent: oklch(0.585 0.21 262);
@@ -46,10 +45,17 @@ body,
   height: 100%;
 }
 
+html,
+body {
+  height: 100dvh;
+}
+
 body {
   /* The body background paints behind the padding, so the status bar / cutout
-     area stays themed while all content shifts below it. */
-  padding: var(--sat) var(--sar) var(--sab) var(--sal);
+     area stays themed while all content shifts below it. Bottom safe-area is
+     handled directly by scrollable containers and fixed bottom bars to avoid
+     double-counting --sab. */
+  padding: var(--sat) var(--sar) 0 var(--sal);
 }
 
 body {
@@ -177,7 +183,14 @@ body {
 }
 .novel-body img {
   max-width: 100%;
+  height: auto;
   border-radius: 8px;
+}
+.novel-body table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
 }
 
 /* Cover rail scroll-snap */
@@ -294,14 +307,19 @@ video::cue {
   .player-volume {
     height: 44px;
   }
+  .touch-target {
+    min-width: 44px;
+    min-height: 44px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .rise-in,
-  .animate-download-wave {
-    animation: none;
-  }
-  * {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }

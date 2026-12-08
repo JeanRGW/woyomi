@@ -10,11 +10,7 @@ export default defineConfig({
     port: 1420,
     strictPort: true,
     fs: {
-      allow: [
-        searchForWorkspaceRoot(process.cwd()),
-        '/home/jean/github/woyomi',
-        '/tmp/opencode'
-      ]
+      allow: [searchForWorkspaceRoot(process.cwd())]
     },
     watch: {
       ignored: ['**/src-tauri/**']

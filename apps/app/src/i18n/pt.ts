@@ -3,6 +3,7 @@ import type { Messages } from './messages'
 /** Português (Brasil). Typed against `Messages` so every key must be covered. */
 export const pt: Messages = {
   // navigation
+  'nav.main': 'Navegação principal',
   'nav.browse': 'Navegar',
   'nav.library': 'Biblioteca',
   'nav.history': 'Histórico',
@@ -11,6 +12,7 @@ export const pt: Messages = {
 
   // shared
   'common.back': 'Voltar',
+  'common.goToLibrary': 'Ir para a biblioteca',
   'common.loading': 'Carregando…',
   'common.loadingEngine': 'Carregando mecanismo…',
   'common.loadingChapter': 'Carregando capítulo…',
@@ -67,6 +69,8 @@ export const pt: Messages = {
   'browse.searching': 'Buscando…',
   'browse.searchEmptyTitle': 'Busque em todas as fontes de uma vez',
   'browse.searchEmptyHint': 'Os resultados são agrupados por fonte. Escolha uma única fonte para resultados paginados.',
+  'browse.noResultsTitle': 'Nenhum resultado encontrado',
+  'browse.noResultsHint': 'Tente outro termo de busca ou fonte.',
   'browse.homeEmptyTitle': 'Seu início está vazio',
   'browse.homeEmptyHint': 'Fixe uma fonte abaixo e as seções dela aparecerão aqui.',
   'browse.noHomeSources': 'Nenhuma fonte expõe uma página inicial.',
@@ -93,6 +97,8 @@ export const pt: Messages = {
   'downloads.title': 'Downloads',
   'downloads.emptyTitle': 'Nenhum download ainda',
   'downloads.emptyHint': 'Baixe um capítulo ou episódio na página do título para acessá-lo offline.',
+  'downloads.webUnavailableTitle': 'Downloads exigem o app para desktop ou celular',
+  'downloads.webUnavailableHint': 'Downloads offline não estão disponíveis na versão navegador.',
   'downloads.stateQueued': 'Na fila',
   'downloads.stateDownloading': 'Baixando',
   'downloads.stateComplete': 'Baixado',
@@ -133,6 +139,8 @@ export const pt: Messages = {
   'media.markAllSeen': 'Marcar todos como vistos',
   'media.markAllUnseen': 'Marcar todos como não vistos',
   'media.offlineSnapshot': 'Exibindo cópia salva',
+  'media.showMoreEpisodes': 'Mostrar mais ({count} restantes)',
+  'media.showMoreEpisodes.one': 'Mostrar mais ({count} restante)',
 
   // history
   'history.emptyTitle': 'Nada assistido ou lido ainda',
@@ -155,11 +163,13 @@ export const pt: Messages = {
   'store.removeRepo': 'Remover repositório {url}',
   'store.available': 'Disponíveis',
   'store.language': 'Idioma',
+  'store.type': 'Tipo',
   'store.allLanguages': 'Todos',
   'store.allTypes': 'Todos os tipos',
   'store.searchPlaceholder': 'Buscar plugins…',
   'store.updateAll': 'Atualizar todos ({count})',
   'store.updatedAllToast': '{count} plugins atualizados',
+  'store.updatedAllToast.one': '{count} plugin atualizado',
   'store.emptyTitle': 'Nenhum plugin encontrado',
   'store.emptyHint': 'Adicione uma URL de repositório acima para descobrir fontes instaláveis.',
   'store.noMatchesTitle': 'Nenhum plugin correspondente',
@@ -172,7 +182,10 @@ export const pt: Messages = {
 
   // settings
   'settings.plugins': 'Plugins',
-  'settings.serverPlaceholder': 'https://your-server.example',
+  'settings.noPlugins': 'Nenhum plugin instalado ainda. Adicione um na aba Plugins.',
+  'plugin.origin.bundled': 'embutido',
+  'plugin.origin.external': 'externo',
+  'settings.serverPlaceholder': 'https://seu-servidor.exemplo',
   'settings.uninstall': 'Desinstalar',
   'settings.enable': 'Ativar {name}',
   'settings.disable': 'Desativar {name}',
@@ -207,6 +220,8 @@ export const pt: Messages = {
   'settings.data': 'Dados',
   'settings.exportLibrary': 'Exportar biblioteca',
   'settings.importLibrary': 'Importar biblioteca',
+  'settings.importSuccess': 'Biblioteca importada',
+  'settings.importError': 'Falha ao importar: {error}',
   'settings.enterServerUrl': 'Digite uma URL de servidor primeiro',
   'settings.enterServerAndUser': 'Digite uma URL de servidor e usuário primeiro',
   'settings.language': 'Idioma',

@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes } from 'react'
+import { useEffect, useId, useRef, useState, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes } from 'react'
 import type { Media } from '@woyomi/core'
 import type { DownloadState } from './downloads'
 import { navigate } from './App'
@@ -11,7 +11,7 @@ import { imageSrc } from './runtime'
 /* ---------- Layout primitives ---------- */
 
 export function Page({ children, wide }: { children: ReactNode; wide?: boolean }) {
-  return <div className={`mx-auto w-full px-4 pb-5 pt-0 md:px-8 md:py-8 ${wide ? 'max-w-7xl' : 'max-w-6xl'}`}>{children}</div>
+  return <div className={`mx-auto w-full px-4 pb-5 pt-4 md:px-8 md:py-8 ${wide ? 'max-w-7xl' : 'max-w-6xl'}`}>{children}</div>
 }
 
 export function PageHeader({ title, children }: { title: string; children?: ReactNode }) {
@@ -46,20 +46,29 @@ const btnVariants: Record<BtnVariant, string> = {
 
 export function Btn({
   variant = 'soft',
+  type = 'button',
   className = '',
   ...props
 }: ButtonHTMLAttributes<HTMLButtonElement> & { variant?: BtnVariant }) {
   return (
     <button
+      type={type}
       className={`inline-flex min-h-10 cursor-pointer items-center justify-center gap-2 rounded-xl px-4 text-sm font-semibold transition-all active:scale-[0.97] disabled:cursor-default disabled:opacity-40 disabled:active:scale-100 ${btnVariants[variant]} ${className}`}
       {...props}
     />
   )
 }
 
-export function Chip({ active, className = '', ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { active?: boolean }) {
+export function Chip({
+  active,
+  type = 'button',
+  className = '',
+  ...props
+}: ButtonHTMLAttributes<HTMLButtonElement> & { active?: boolean }) {
   return (
     <button
+      type={type}
+      aria-pressed={active}
       className={`inline-flex min-h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3.5 text-[13px] font-semibold capitalize transition-all active:scale-[0.96] ${
         active ? 'bg-accent-deep text-white shadow-sm shadow-accent/25' : 'bg-surface-2 text-muted hover:bg-surface-3 hover:text-fg'
       } ${className}`}
@@ -80,7 +89,7 @@ export function TextInput({ className = '', ...props }: InputHTMLAttributes<HTML
 export function SelectInput({ className = '', ...props }: SelectHTMLAttributes<HTMLSelectElement>) {
   return (
     <select
-      className={`min-h-10 cursor-pointer rounded-xl border border-line bg-surface-2 px-3 text-sm font-medium text-fg focus:border-accent focus:outline-none ${className}`}
+      className={`min-h-10 max-w-full cursor-pointer rounded-xl border border-line bg-surface-2 px-3 text-base font-medium text-fg focus:border-accent focus:outline-none md:text-sm ${className}`}
       {...props}
     />
   )
@@ -108,7 +117,98 @@ export function Toggle({ checked, onChange, label }: { checked: boolean; onChang
 export function Banner({ tone, children }: { tone: 'error' | 'ok'; children: ReactNode }) {
   const styles =
     tone === 'error' ? 'border-danger/40 bg-danger-soft text-danger' : 'border-ok/40 bg-ok-soft text-ok'
-  return <div className={`my-3 rounded-xl border px-4 py-3 text-sm font-medium ${styles}`}>{children}</div>
+  return (
+    <div role={tone === 'error' ? 'alert' : 'status'} className={`my-3 rounded-xl border px-4 py-3 text-sm font-medium ${styles}`}>
+      {children}
+    </div>
+  )
+}
+
+export function Modal({
+  open,
+  onClose,
+  labelledBy,
+  children
+}: {
+  open: boolean
+  onClose: () => void
+  labelledBy: string
+  children: ReactNode
+}) {
+  const panelRef = useRef<HTMLDivElement>(null)
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
+
+  useEffect(() => {
+    if (!open) return
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : undefined
+    const panel = panelRef.current
+    const focusable = () =>
+      panel
+        ? Array.from(
+            panel.querySelectorAll<HTMLElement>(
+              'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+            )
+          )
+        : []
+    const items = focusable()
+    if (items[0]) items[0].focus()
+    else panel?.focus()
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        onCloseRef.current()
+        return
+      }
+      if (event.key !== 'Tab') return
+      const currentItems = focusable()
+      const first = currentItems[0]
+      const last = currentItems[currentItems.length - 1]
+      if (!first || !last) {
+        event.preventDefault()
+        panel?.focus()
+        return
+      }
+      const active = document.activeElement
+      if (!panel?.contains(active)) {
+        event.preventDefault()
+        ;(event.shiftKey ? last : first).focus()
+      } else if (event.shiftKey && active === first) {
+        event.preventDefault()
+        last.focus()
+      } else if (!event.shiftKey && active === last) {
+        event.preventDefault()
+        first.focus()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+      if (previous?.isConnected) previous.focus()
+    }
+  }, [open])
+
+  if (!open) return null
+
+  return (
+    <div
+      className="fixed inset-0 z-50 grid place-items-center bg-black/60 p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby={labelledBy}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose()
+      }}
+    >
+      <div
+        ref={panelRef}
+        tabIndex={-1}
+        className="max-h-[85%] w-full max-w-sm overflow-y-auto rounded-2xl border border-line bg-surface p-5 shadow-2xl focus:outline-none"
+      >
+        {children}
+      </div>
+    </div>
+  )
 }
 
 export function EmptyState({ icon, title, hint }: { icon: IconName; title: string; hint?: string }) {
@@ -127,6 +227,7 @@ export function BackButton() {
   const t = useT()
   return (
     <button
+      type="button"
       onClick={goBackOrLibrary}
       className="mb-4 inline-flex min-h-10 cursor-pointer items-center gap-2 rounded-xl bg-surface/80 px-3.5 text-sm font-semibold text-muted backdrop-blur transition-colors hover:bg-surface-2 hover:text-fg"
     >
@@ -326,7 +427,12 @@ export function MediaCard({ media, className = '' }: { media: Media; className?:
       onClick={open}
       role="button"
       tabIndex={0}
-      onKeyDown={(e) => e.key === 'Enter' && open()}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault()
+          open()
+        }
+      }}
     >
       <div className="overflow-hidden rounded-xl ring-1 ring-white/5 transition-all duration-200 group-hover:ring-2 group-hover:ring-accent/70">
         <CoverArt media={media} className="transition-transform duration-200 group-hover:scale-[1.04]" />
@@ -438,7 +544,12 @@ export function EpisodeRow({
         role="button"
         tabIndex={0}
         onClick={onOpen}
-        onKeyDown={(e) => e.key === 'Enter' && onOpen()}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault()
+            onOpen()
+          }
+        }}
         className="min-w-0 flex-1 cursor-pointer truncate rounded-lg px-1.5 py-1.5 text-sm font-medium hover:bg-surface-2"
       >
         {label}
@@ -457,7 +568,7 @@ export function EpisodeRow({
             disabled={isQueued || isDownloading || isComplete}
             title={downloadLabel}
             aria-label={downloadLabel}
-            className={`grid size-9 cursor-pointer place-items-center rounded-lg transition-colors disabled:cursor-default ${
+            className={`touch-target grid size-9 cursor-pointer place-items-center rounded-lg transition-colors disabled:cursor-default ${
               isComplete
                 ? 'text-ok'
                 : isDownloading || isQueued
@@ -479,10 +590,11 @@ export function EpisodeRow({
           </button>
         )}
         <button
+          type="button"
           onClick={onToggleSeen}
           title={active ? t('common.markUnseen') : t('common.markSeen')}
           aria-label={active ? t('common.markUnseen') : t('common.markSeen')}
-          className={`grid size-9 cursor-pointer place-items-center rounded-lg transition-colors ${
+          className={`touch-target grid size-9 cursor-pointer place-items-center rounded-lg transition-colors ${
             active ? 'text-accent hover:bg-surface-2' : 'text-faint hover:bg-surface-2 hover:text-fg'
           }`}
         >

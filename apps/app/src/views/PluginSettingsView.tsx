@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { AppRuntime } from '../runtime'
-import { navigate } from '../App'
+import { goBackOrLibrary } from '../hooks'
 import { useT } from '../i18n'
 import { EmptyState, Page } from '../components'
 import { PluginSettings } from './PluginSettings'
@@ -21,7 +21,8 @@ export function PluginSettingsView({ runtime }: { runtime: AppRuntime }) {
   return (
     <Page>
       <button
-        onClick={() => navigate({ name: 'settings' })}
+        type="button"
+        onClick={goBackOrLibrary}
         className="mb-4 inline-flex min-h-10 cursor-pointer items-center gap-2 rounded-xl bg-surface/80 px-3.5 text-sm font-semibold text-muted transition-colors hover:bg-surface-2 hover:text-fg"
       >
         <Icon name="back" size={17} />
@@ -41,7 +42,8 @@ export function PluginSettingsView({ runtime }: { runtime: AppRuntime }) {
               <div className="flex flex-wrap items-baseline gap-x-2">
                 <h2 className="text-base font-bold">{p.registration.manifest.name}</h2>
                 <span className="text-xs text-faint">
-                  {t('common.version', { version: p.registration.manifest.version })} · {p.origin}
+                  {t('common.version', { version: p.registration.manifest.version })} ·{' '}
+                  {t(p.origin === 'bundled' ? 'plugin.origin.bundled' : 'plugin.origin.external')}
                 </span>
               </div>
               {p.registration.manifest.description && <p className="mt-0.5 text-xs text-muted">{p.registration.manifest.description}</p>}
@@ -55,6 +57,8 @@ export function PluginSettingsView({ runtime }: { runtime: AppRuntime }) {
                       return (
                         <button
                           key={s.id}
+                          type="button"
+                          aria-pressed={enabled}
                           onClick={() => {
                             runtime.setSourceEnabled(p.registration.manifest.id, s.id, !enabled)
                             refresh()
