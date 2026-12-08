@@ -199,5 +199,37 @@ describe('dash-plan', () => {
     ])
     // Preferred mp4a.40.2 over higher-bitrate ec-3
     expect(plan.tracks[1]?.initSegment?.url).toBe('https://cdn.example/a-aac.mp4')
+
+    // Demuxed MP4 SegmentTemplate video paired ONLY with incompatible WebM audio must not download silent video
+    const incompatibleAudio = `<?xml version="1.0"?>
+<MPD type="static" mediaPresentationDuration="PT10S">
+  <Period>
+    <AdaptationSet contentType="video" mimeType="video/mp4">
+      <SegmentTemplate timescale="1" duration="5" startNumber="1" initialization="init.mp4" media="v-$Number$.m4s"/>
+      <Representation id="v1" bandwidth="1500000" height="720"/>
+    </AdaptationSet>
+    <AdaptationSet contentType="audio" mimeType="audio/webm">
+      <SegmentTemplate timescale="1" duration="5" startNumber="1" initialization="a.webm" media="a-$Number$.webm"/>
+      <Representation id="a1" bandwidth="128000"/>
+    </AdaptationSet>
+  </Period>
+</MPD>`
+    await expect(
+      probeDashStream({ url: 'https://cdn.example/incompat.mpd', kind: 'dash' }, mockFetcher(incompatibleAudio))
+    ).rejects.toMatchObject({ reason: 'unsupported' })
+
+    // Fixed-duration SegmentTemplate exceeding MAX_DASH_SEGMENTS (20_000) is rejected before OOM
+    const hugeTemplate = `<?xml version="1.0"?>
+<MPD type="static" mediaPresentationDuration="PT2H">
+  <Period>
+    <AdaptationSet contentType="video" mimeType="video/mp4">
+      <SegmentTemplate timescale="1000" duration="1" startNumber="1" media="v-$Number$.m4s"/>
+      <Representation id="v1" bandwidth="1000000" height="720"/>
+    </AdaptationSet>
+  </Period>
+</MPD>`
+    await expect(
+      buildDashDownloadPlan({ url: 'https://cdn.example/huge.mpd', kind: 'dash' }, '720p', mockFetcher(hugeTemplate))
+    ).rejects.toMatchObject({ reason: 'unsupported' })
   })
 })

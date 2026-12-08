@@ -12,6 +12,8 @@ import {
   type VideoDownloadOption
 } from './segment-plan'
 
+const MAX_DASH_SEGMENTS = 20_000
+
 interface XmlElementLike {
   tagName: string
   localName?: string
@@ -182,6 +184,8 @@ function parseDashManifest(xml: string, manifestUrl: string): {
     const setBase = resolveBaseUrl(setEl, periodBase.url)
     const setMime = (setEl.getAttribute('mimeType') ?? '').toLowerCase()
     const setCodecs = setEl.getAttribute('codecs') ?? undefined
+    const setWidth = Number(setEl.getAttribute('width') ?? 0) || undefined
+    const setHeight = Number(setEl.getAttribute('height') ?? 0) || undefined
     const setLang = setEl.getAttribute('lang') ?? undefined
     const setRole = readRoleValue(setEl)
     const setTemplate = firstChild(setEl, 'SegmentTemplate') ?? periodTemplate
@@ -208,8 +212,8 @@ function parseDashManifest(xml: string, manifestUrl: string): {
       else mode = 'base'
 
       const bandwidth = Number(repEl.getAttribute('bandwidth') ?? 0) || 0
-      const width = Number(repEl.getAttribute('width') ?? 0) || undefined
-      const height = Number(repEl.getAttribute('height') ?? 0) || undefined
+      const width = Number(repEl.getAttribute('width') ?? 0) || setWidth
+      const height = Number(repEl.getAttribute('height') ?? 0) || setHeight
       const codecs = repEl.getAttribute('codecs') ?? setCodecs
       const id = repEl.getAttribute('id') ?? `${kind}-${bandwidth}`
       const effectiveMime = mimeType || (kind === 'video' ? 'video/mp4' : 'audio/mp4')
@@ -402,7 +406,13 @@ function buildSegmentedTrack(
           const remaining = Math.max(0, endTick - currentTime)
           repeatCount = Math.max(0, Math.ceil(remaining / d) - 1)
         }
-        const iterations = Math.min(repeatCount + 1, 20_000)
+        const iterations = repeatCount + 1
+        if (segments.length + iterations > MAX_DASH_SEGMENTS) {
+          throw new DownloadUnsupportedError(
+            'unsupported',
+            `DASH manifest exceeds segment limit (${MAX_DASH_SEGMENTS}).`
+          )
+        }
         const durSec = d / timescale
         for (let k = 0; k < iterations; k += 1) {
           const rawUrl = expandDashTemplateString(mediaTpl, {
@@ -428,6 +438,12 @@ function buildSegmentedTrack(
       }
       const durSec = fixedDuration / timescale
       const count = Math.ceil(rep.durationSeconds / durSec)
+      if (!Number.isFinite(count) || count <= 0 || count > MAX_DASH_SEGMENTS) {
+        throw new DownloadUnsupportedError(
+          'unsupported',
+          `DASH manifest exceeds segment limit (${MAX_DASH_SEGMENTS}).`
+        )
+      }
       const start = Number.isFinite(startNumber) ? startNumber : 1
       for (let i = 0; i < count; i += 1) {
         const segNumber = start + i
@@ -471,7 +487,13 @@ function buildSegmentedTrack(
       const d = Number(sEl.getAttribute('d') ?? 0)
       if (!Number.isFinite(d) || d <= 0) continue
       const r = Math.max(0, Number(sEl.getAttribute('r') ?? 0) || 0)
-      const count = Math.min(r + 1, 20_000)
+      const count = r + 1
+      if (timelineDurations.length + count > MAX_DASH_SEGMENTS) {
+        throw new DownloadUnsupportedError(
+          'unsupported',
+          `DASH manifest exceeds segment limit (${MAX_DASH_SEGMENTS}).`
+        )
+      }
       for (let k = 0; k < count; k += 1) timelineDurations.push(d / timescale)
     }
   }
@@ -494,6 +516,12 @@ function buildSegmentedTrack(
   const segments: SegmentDownloadItem[] = []
   let totalDuration = 0
   const segElements = directChildren(listEl, 'SegmentURL')
+  if (segElements.length > MAX_DASH_SEGMENTS) {
+    throw new DownloadUnsupportedError(
+      'unsupported',
+      `DASH manifest exceeds segment limit (${MAX_DASH_SEGMENTS}).`
+    )
+  }
   for (let i = 0; i < segElements.length; i += 1) {
     const segEl = segElements[i]!
     const media = segEl.getAttribute('media')
@@ -612,18 +640,24 @@ export async function probeDashStream(
 ): Promise<VideoDownloadOption[]> {
   const fetched = await fetchManifest(stream.url, stream.headers)
   const parsed = parseDashManifest(fetched.body, fetched.finalUrl)
-  const downloadable = deduplicateVideoReps(
+  const candidates = deduplicateVideoReps(
     parsed.videoReps.filter((rep) => isDownloadableRepresentation(rep, fetched.finalUrl))
   )
-  if (downloadable.length === 0) {
+  const paired: Array<{ rep: DashRepresentationInfo; audio?: DashRepresentationInfo }> = []
+  for (const rep of candidates) {
+    const audio = pickBestAudio(parsed.audioReps, rep, fetched.finalUrl)
+    // If the MPD declares separate audio tracks, never silently download a mute video.
+    if (parsed.audioReps.length > 0 && !audio) continue
+    paired.push({ rep, audio })
+  }
+  if (paired.length === 0) {
     if (parsed.hasAnyDrm) {
       throw new DownloadUnsupportedError('drm', 'DRM-protected DASH streams cannot be downloaded.')
     }
     throw new DownloadUnsupportedError('unsupported', 'No downloadable video representations found in DASH manifest.')
   }
 
-  return downloadable.map((rep) => {
-    const audio = pickBestAudio(parsed.audioReps, rep, fetched.finalUrl)
+  return paired.map(({ rep, audio }) => {
     const totalBandwidth = rep.bandwidth + (audio?.bandwidth ?? 0)
     const estimatedBytes =
       totalBandwidth > 0 && parsed.durationSeconds > 0
@@ -650,24 +684,30 @@ export async function buildDashDownloadPlan(
   const referenceUrl = new URL(stream.url)
   const hasHeaders = !!stream.headers && Object.keys(stream.headers).length > 0
   const parsed = parseDashManifest(fetched.body, fetched.finalUrl)
-  const downloadable = deduplicateVideoReps(
+  const candidates = deduplicateVideoReps(
     parsed.videoReps.filter((rep) => isDownloadableRepresentation(rep, fetched.finalUrl))
   )
+  const paired: Array<{ rep: DashRepresentationInfo; audio?: DashRepresentationInfo }> = []
+  for (const rep of candidates) {
+    const audio = pickBestAudio(parsed.audioReps, rep, fetched.finalUrl)
+    if (parsed.audioReps.length > 0 && !audio) continue
+    paired.push({ rep, audio })
+  }
 
-  if (downloadable.length === 0) {
+  if (paired.length === 0) {
     if (parsed.hasAnyDrm) {
       throw new DownloadUnsupportedError('drm', 'DRM-protected DASH streams cannot be downloaded.')
     }
     throw new DownloadUnsupportedError('unsupported', 'No downloadable video representations found in DASH manifest.')
   }
 
-  const videoRep =
-    downloadable.find((rep) => rep.label === selectedQuality)
-    ?? (selectedQuality === (stream.quality?.trim() || 'DASH') ? downloadable[0] : undefined)
-  if (!videoRep) {
+  const chosen =
+    paired.find(({ rep }) => rep.label === selectedQuality)
+    ?? (selectedQuality === (stream.quality?.trim() || 'DASH') ? paired[0] : undefined)
+  if (!chosen) {
     throw new Error(`DASH quality not found: ${selectedQuality}`)
   }
-  const audioRep = pickBestAudio(parsed.audioReps, videoRep, fetched.finalUrl)
+  const { rep: videoRep, audio: audioRep } = chosen
 
   if (videoRep.mode === 'base') {
     const videoUrl = resolveHttpUrl(videoRep.baseUrl, fetched.finalUrl)

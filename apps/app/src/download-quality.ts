@@ -58,6 +58,18 @@ const DUB_PATTERN =
 const SUB_PATTERN =
   /(?:^|[\s([\-_/,·])(?:sub|subbed|subtitled|legendado|legendada|legendados|legendadas|leg)(?:$|[\s)\]\-_/,·])/i
 
+const RESOLUTION_RANK_UNIT = 1_000_000_000
+
+/** Quantize resolution-based ranks to their resolution tier so VBR bitrate
+ *  fluctuations within the same resolution (e.g. 1080p 2.4 Mbps vs 2.6 Mbps)
+ *  do not falsely trigger "Higher quality available" prompts. */
+function qualityTierRank(sortRank: number): number {
+  if (sortRank >= RESOLUTION_RANK_UNIT) {
+    return Math.floor(sortRank / RESOLUTION_RANK_UNIT) * RESOLUTION_RANK_UNIT
+  }
+  return sortRank
+}
+
 function scopePrefKey(scope: DownloadQualityScope, id: string): string {
   return `downloads.qualityPref.${scope}:${id}`
 }
@@ -276,7 +288,7 @@ export function resolveAutoDownloadQuality(
     const highestOption = pickHighestOption(effectivePool)!
     const higherQualityAppeared =
       !matchedViaHighest
-      && highestOption.sortRank > pref.knownMaxRank
+      && qualityTierRank(highestOption.sortRank) > qualityTierRank(pref.knownMaxRank)
       && (!matched || normalizeQuality(highestOption.quality) !== normalizeQuality(matched.quality))
 
     if (higherQualityAppeared) {
@@ -341,28 +353,32 @@ export function mergeQualityPreference(
   reason: QualityPromptReason,
   opts?: { asHighest?: boolean; audioMode?: AudioPreferenceMode }
 ): DownloadQualityPref {
-  // On a one-time audioUnavailable fallback where the user didn't pick a new
-  // explicit dub/sub mode, preserve their previously saved audioMode.
-  const audioMode =
+  const isOneTimeAudioFallback =
     reason === 'audioUnavailable' && (!opts?.audioMode || opts.audioMode === 'any')
-      ? previous?.audioMode
-      : (opts?.audioMode ?? previous?.audioMode)
+  const audioMode = isOneTimeAudioFallback
+    ? previous?.audioMode
+    : (opts?.audioMode ?? previous?.audioMode)
   const rankPool = filterOptionsByAudio(availableOptions, audioMode, chosen.audio)
   const effectiveRankPool = rankPool.length > 0 ? rankPool : availableOptions
-  const seenMaxRank = effectiveRankPool.reduce((max, option) => Math.max(max, option.sortRank), 0)
-  const knownMaxRank = Math.max(previous?.knownMaxRank ?? 0, seenMaxRank)
+  const seenMaxRank = effectiveRankPool.reduce(
+    (max, option) => Math.max(max, qualityTierRank(option.sortRank)),
+    0
+  )
+  const knownMaxRank = Math.max(qualityTierRank(previous?.knownMaxRank ?? 0), seenMaxRank)
 
   const prevOrder = previous?.order ?? []
   const token = opts?.asHighest ? HIGHEST_QUALITY_TOKEN : chosen.quality
   const tokenNorm = normalizeQuality(token)
   const withoutToken = prevOrder.filter((q) => normalizeQuality(q) !== tokenNorm)
 
-  // If the user's preferred quality wasn't available on this episode, append the
-  // fallback choice so higher-priority qualities remain preferred on future episodes.
+  // Preserve saved quality priority on one-time audioUnavailable fallbacks so a
+  // single missing-dub episode doesn't downgrade future episodes or replace __highest__.
   const order =
-    !opts?.asHighest && reason === 'unavailable' && prevOrder.length > 0
-      ? [...withoutToken, token]
-      : [token, ...withoutToken]
+    isOneTimeAudioFallback && prevOrder.length > 0
+      ? prevOrder
+      : !opts?.asHighest && reason === 'unavailable' && prevOrder.length > 0
+        ? [...withoutToken, token]
+        : [token, ...withoutToken]
 
   return {
     order,

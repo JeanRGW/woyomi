@@ -599,7 +599,9 @@ async fn send_segment_following_redirects(
                 .join(location)
                 .map_err(|e| format!("invalid redirect url: {e}"))?;
             let next_url = validate_target_url(next_raw.as_str(), allow_private)?;
-            if send_headers && !is_same_site_url(&next_url, &initial_url) {
+            let is_https_downgrade =
+                initial_url.scheme() == "https" && next_url.scheme() == "http";
+            if send_headers && (is_https_downgrade || !is_same_site_url(&next_url, &initial_url)) {
                 send_headers = false;
             }
             current_url = next_url;
@@ -611,16 +613,15 @@ async fn send_segment_following_redirects(
 }
 
 fn check_segment_status(status: reqwest::StatusCode, range: Option<(u64, u64)>) -> Result<(), String> {
-    if range.is_some() {
-        if status != reqwest::StatusCode::PARTIAL_CONTENT {
-            return Err(format!(
-                "byte-range request returned HTTP {status} (expected 206 Partial Content)"
-            ));
-        }
-        return Ok(());
-    }
+    // Check non-2xx errors first so transient 5xx/429/408 on byte-range requests
+    // still surface as retryable HTTP errors instead of "expected 206".
     if !status.is_success() {
         return Err(format!("download returned HTTP {status}"));
+    }
+    if range.is_some() && status != reqwest::StatusCode::PARTIAL_CONTENT {
+        return Err(format!(
+            "byte-range request returned HTTP {status} (expected 206 Partial Content)"
+        ));
     }
     Ok(())
 }
@@ -915,7 +916,7 @@ async fn fetch_buffered_segment(
                 }
             }
             if let Some(len) = expected {
-                if len as usize > MAX_BUFFERED_SEGMENT_BYTES {
+                if len > MAX_BUFFERED_SEGMENT_BYTES as u64 {
                     return Err(format!(
                         "segment size {len} exceeds limit {MAX_BUFFERED_SEGMENT_BYTES}"
                     ));
@@ -1564,8 +1565,13 @@ mod tests {
         )
         .is_err());
 
-        // Byte-range status check strictly requires 206 Partial Content
-        assert!(check_segment_status(reqwest::StatusCode::OK, Some((0, 100))).is_err());
+        // Byte-range status check strictly requires 206 Partial Content for 2xx,
+        // while keeping transient 502/429 errors retryable.
+        let ok_err = check_segment_status(reqwest::StatusCode::OK, Some((0, 100))).unwrap_err();
+        assert!(!is_transient_segment_error(&ok_err));
+        let bad_gw_err =
+            check_segment_status(reqwest::StatusCode::BAD_GATEWAY, Some((0, 100))).unwrap_err();
+        assert!(is_transient_segment_error(&bad_gw_err));
         assert!(check_segment_status(reqwest::StatusCode::PARTIAL_CONTENT, Some((0, 100))).is_ok());
     }
 

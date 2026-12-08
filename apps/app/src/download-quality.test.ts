@@ -207,11 +207,28 @@ describe('download-quality preferences', () => {
     expect(classifyOptionAudio({ quality: '1080p Dublada', label: '1080p Dublada' })).toBe('dub')
     expect(classifyOptionAudio({ quality: '720p Legendada', label: '720p Legendada' })).toBe('sub')
 
-    // One-time audioUnavailable fallback with audioMode='any' preserves previously saved audioMode
+    // One-time audioUnavailable fallback with audioMode='any' preserves both audioMode AND saved order (__highest__)
     const savedDubPref = { order: [HIGHEST_QUALITY_TOKEN], audioMode: 'dub' as const, knownMaxRank: 1_080_000_000_000 }
     const mergedFallback = mergeQualityPreference(savedDubPref, subOnly[0]!, subOnly, 'audioUnavailable', {
       audioMode: 'any'
     })
     expect(mergedFallback.audioMode).toBe('dub')
+    expect(mergedFallback.order).toEqual([HIGHEST_QUALITY_TOKEN])
+
+    // VBR bitrate fluctuations within the same resolution (1080p 2.4 Mbps -> 3.0 Mbps)
+    // must NOT re-prompt "Higher quality available" when the user remembered 720p.
+    const vbrEp1: VideoDownloadOption[] = [
+      { id: '1', label: '1080p', kind: 'hls', quality: '1080p', sortRank: qualitySortRank(1080, 2_400_000, '1080p') },
+      { id: '2', label: '720p', kind: 'hls', quality: '720p', sortRank: qualitySortRank(720, 1_200_000, '720p') }
+    ]
+    const vbrEp2: VideoDownloadOption[] = [
+      { id: '1', label: '1080p', kind: 'hls', quality: '1080p', sortRank: qualitySortRank(1080, 3_200_000, '1080p') },
+      { id: '2', label: '720p', kind: 'hls', quality: '720p', sortRank: qualitySortRank(720, 1_300_000, '720p') }
+    ]
+    const vbrPref = mergeQualityPreference(undefined, vbrEp1[1]!, vbrEp1, 'initial')
+    expect(resolveAutoDownloadQuality(vbrEp2, { scope: 'media', pref: vbrPref }, [])).toMatchObject({
+      action: 'auto',
+      option: { quality: '720p' }
+    })
   })
 })
