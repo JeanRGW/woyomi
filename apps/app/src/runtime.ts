@@ -111,7 +111,7 @@ function registrableSiteKey(hostname: string): string | undefined {
  * `b.site.co.uk`). Keeps multi-CDN segment hosts routed through the proxy
  * while never leaking headers to unrelated origins.
  */
-function isSameSiteUrl(candidate: URL, reference: URL): boolean {
+export function isSameSiteUrl(candidate: URL, reference: URL): boolean {
   if (candidate.origin === reference.origin) return true
   const siteA = registrableSiteKey(candidate.hostname)
   const siteB = registrableSiteKey(reference.hostname)

@@ -18,7 +18,7 @@ import logoUrl from './assets/woyomi-logo-horizontal-reverse.svg'
 
 export type Route =
   | { name: 'browse' }
-  | { name: 'library' }
+  | { name: 'library'; filter?: 'downloaded' }
   | { name: 'history' }
   | { name: 'downloads' }
   | { name: 'media'; sourceId: string; mediaId: string }
@@ -70,6 +70,7 @@ export function parseHash(hash: string): Route {
     case 'browse':
       return { name: 'browse' }
     case 'library':
+      return rest[0] === 'downloaded' ? { name: 'library', filter: 'downloaded' } : { name: 'library' }
     default:
       return { name: 'library' }
   }
@@ -80,7 +81,9 @@ export function navigate(route: Route, opts?: { replace?: boolean }): void {
     route.name === 'browse'
       ? '#/browse'
       : route.name === 'library'
-        ? '#/library'
+        ? route.filter === 'downloaded'
+          ? '#/library/downloaded'
+          : '#/library'
         : route.name === 'history'
           ? '#/history'
           : route.name === 'downloads'
@@ -266,7 +269,7 @@ function Content({ route, runtime }: { route: Route; runtime: AppRuntime }) {
     case 'history':
       return <HistoryView runtime={runtime} />
     case 'library':
-      return <LibraryView runtime={runtime} />
+      return <LibraryView runtime={runtime} initialFilter={route.filter} />
     case 'downloads':
       return <DownloadsView runtime={runtime} />
     case 'media':

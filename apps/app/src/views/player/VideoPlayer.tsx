@@ -8,7 +8,7 @@ import Hls, {
   type MediaPlaylist,
   type PlaylistLoaderContext
 } from 'hls.js'
-import type { Episode, Media, PreferencesApi, StreamSource } from '@woyomi/core'
+import type { Episode, Media, PreferencesApi, StreamKind, StreamSource } from '@woyomi/core'
 import { imageSrc, playableStreamUrl, rewriteDashManifest, rewriteHlsPlaylist, type AppRuntime } from '../../runtime'
 import { useT } from '../../i18n'
 import { formatEpisodeLabel } from '../../format'
@@ -66,6 +66,7 @@ interface VideoPlayerProps {
   episodes: Episode[]
   streams: StreamSource[]
   localUrl?: string
+  localKind?: StreamKind
   downloadedEpisodeIds: Set<string>
   previousEpisode?: Episode
   nextEpisode?: Episode
@@ -249,6 +250,7 @@ export function VideoPlayer({
   episodes,
   streams,
   localUrl,
+  localKind,
   downloadedEpisodeIds,
   previousEpisode,
   nextEpisode,
@@ -759,7 +761,7 @@ export function VideoPlayer({
     const video = videoRef.current
     if (!video || !prefsLoaded || !positionLoaded || !selectionReady) return
 
-    const source = localUrl ? { url: localUrl, kind: 'mp4' as const } : selectedStream
+    const source = localUrl ? { url: localUrl, kind: localKind ?? 'mp4' } : selectedStream
     if (!source) {
       setBuffering(false)
       setFatalError(translateRef.current('player.noStreams'))
@@ -1086,24 +1088,28 @@ export function VideoPlayer({
           return
         }
         try {
-          // Segment templates are root-relative (`/i/.../$RepresentationID$...`); after
-          // proxying they must be rewrapped or dash.js resolves them against the proxy
-          // base and 404s. Fetch + rewrite + Blob keeps $ variables intact.
-          dashAbortController = new AbortController()
-          dashFetchTimer = window.setTimeout(() => dashAbortController?.abort(), 15_000)
-          const manifestRes = await fetch(url, { signal: dashAbortController.signal })
-          window.clearTimeout(dashFetchTimer)
-          dashFetchTimer = undefined
-          if (!manifestRes.ok) throw new Error(`DASH manifest -> HTTP ${manifestRes.status}`)
-          const manifestText = await manifestRes.text()
-          if (cancelled) return
-          const rewritten = rewriteDashManifest(manifestText, source.url, url)
-          const blobUrl = URL.createObjectURL(new Blob([rewritten], { type: 'application/dash+xml' }))
-          if (cancelled) {
-            URL.revokeObjectURL(blobUrl)
-            return
+          let manifestUrl = url
+          if (!localUrl) {
+            // Segment templates are root-relative (`/i/.../$RepresentationID$...`); after
+            // proxying they must be rewrapped or dash.js resolves them against the proxy
+            // base and 404s. Fetch + rewrite + Blob keeps $ variables intact.
+            dashAbortController = new AbortController()
+            dashFetchTimer = window.setTimeout(() => dashAbortController?.abort(), 15_000)
+            const manifestRes = await fetch(url, { signal: dashAbortController.signal })
+            window.clearTimeout(dashFetchTimer)
+            dashFetchTimer = undefined
+            if (!manifestRes.ok) throw new Error(`DASH manifest -> HTTP ${manifestRes.status}`)
+            const manifestText = await manifestRes.text()
+            if (cancelled) return
+            const rewritten = rewriteDashManifest(manifestText, source.url, url)
+            const blobUrl = URL.createObjectURL(new Blob([rewritten], { type: 'application/dash+xml' }))
+            if (cancelled) {
+              URL.revokeObjectURL(blobUrl)
+              return
+            }
+            dashObjectUrl = blobUrl
+            manifestUrl = blobUrl
           }
-          dashObjectUrl = blobUrl
           const { default: dashjs } = await import('dashjs')
           if (cancelled) return
           const player = dashjs.MediaPlayer().create()
@@ -1165,7 +1171,7 @@ export function VideoPlayer({
             })
             fail(translateRef.current('player.playbackFailed'))
           })
-          player.initialize(video, blobUrl, playIntentRef.current)
+          player.initialize(video, manifestUrl, playIntentRef.current)
         } catch (dashError) {
           window.clearTimeout(dashFetchTimer)
           dashFetchTimer = undefined
@@ -1370,7 +1376,7 @@ export function VideoPlayer({
         rebuildingRef.current = false
       }
     }
-  }, [localUrl, selectedStream, selectedStreamIndex, sourceRevision, prefsLoaded, positionLoaded, selectionReady, streams, runtime.engine.prefs, episode.id])
+  }, [localUrl, localKind, selectedStream, selectedStreamIndex, sourceRevision, prefsLoaded, positionLoaded, selectionReady, streams, runtime.engine.prefs, episode.id])
 
   useEffect(() => {
     window.clearTimeout(hideTimerRef.current)

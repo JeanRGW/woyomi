@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { LibraryEntry, LibraryStatus, MediaType } from '@woyomi/core'
+import type { LibraryEntry, LibraryStatus, Media, MediaType } from '@woyomi/core'
+import type { DownloadRecord } from '../downloads'
 import type { AppRuntime } from '../runtime'
-import { useT } from '../i18n'
+import { formatBytes } from '../format'
+import { useLocale, useT } from '../i18n'
 import { libraryStatusFilterKey, mediaTypeLabelKey } from '../i18n/messages'
 import {
   Banner,
@@ -28,24 +30,57 @@ const STATUS_SORT_ORDER: Record<LibraryStatus, number> = {
   dropped: 4
 }
 type SortOption = 'updated' | 'title' | 'status'
+type LibraryFilter = LibraryStatus | 'all' | 'downloaded'
 
-export function LibraryView({ runtime }: { runtime: AppRuntime }) {
+interface DownloadedMediaSummary {
+  media: Media
+  count: number
+  totalBytes: number
+  latestAt: number
+}
+
+interface DisplayItem {
+  media: Media
+  status?: LibraryStatus
+  updatedAt: number
+  downloaded?: DownloadedMediaSummary
+}
+
+export function LibraryView({
+  runtime,
+  initialFilter
+}: {
+  runtime: AppRuntime
+  initialFilter?: 'downloaded'
+}) {
   const t = useT()
+  const locale = useLocale()
   const [entries, setEntries] = useState<LibraryEntry[]>([])
+  const [downloads, setDownloads] = useState<DownloadRecord[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
-  const [filter, setFilter] = useState<LibraryStatus | 'all'>('all')
+  const [filter, setFilter] = useState<LibraryFilter>(initialFilter ?? 'all')
   const [typeFilter, setTypeFilter] = useState<MediaType | 'all'>('all')
   const [searchQuery, setSearchQuery] = useState('')
   const [sortBy, setSortBy] = useState<SortOption>('updated')
   const seqRef = useRef(0)
 
+  useEffect(() => {
+    if (initialFilter === 'downloaded') setFilter('downloaded')
+  }, [initialFilter])
+
   const refresh = useCallback(async () => {
     const seq = ++seqRef.current
     setError('')
     try {
-      const list = await runtime.store.list()
-      if (seqRef.current === seq) setEntries(list)
+      const [list, dlList] = await Promise.all([
+        runtime.store.list(),
+        runtime.downloads ? runtime.downloads.list().catch(() => []) : Promise.resolve([])
+      ])
+      if (seqRef.current === seq) {
+        setEntries(list)
+        setDownloads(dlList)
+      }
     } catch (e) {
       if (seqRef.current === seq) setError(e instanceof Error ? e.message : String(e))
     } finally {
@@ -55,10 +90,44 @@ export function LibraryView({ runtime }: { runtime: AppRuntime }) {
 
   useEffect(() => {
     void refresh()
+    const unsubscribe = runtime.downloads?.subscribe(() => {
+      void runtime.downloads
+        ?.list()
+        .then((list) => setDownloads(list))
+        .catch(() => undefined)
+    })
     return () => {
       seqRef.current += 1
+      unsubscribe?.()
     }
-  }, [refresh])
+  }, [refresh, runtime.downloads])
+
+  const activeQueueCount = useMemo(
+    () => downloads.filter((d) => d.state === 'downloading' || d.state === 'queued').length,
+    [downloads]
+  )
+
+  const downloadedByMedia = useMemo(() => {
+    const map = new Map<string, DownloadedMediaSummary>()
+    for (const record of downloads) {
+      if (record.state !== 'complete') continue
+      const existing = map.get(record.media.id)
+      const size = record.totalBytes ?? record.downloadedBytes
+      if (existing) {
+        existing.count += 1
+        existing.totalBytes += size
+        if (record.updatedAt > existing.latestAt) existing.latestAt = record.updatedAt
+      } else {
+        map.set(record.media.id, {
+          media: record.media,
+          count: 1,
+          totalBytes: size,
+          latestAt: record.updatedAt
+        })
+      }
+    }
+    return map
+  }, [downloads])
 
   const counts = useMemo(
     () =>
@@ -69,12 +138,35 @@ export function LibraryView({ runtime }: { runtime: AppRuntime }) {
     [entries]
   )
 
-  const availableTypes = useMemo(() => Array.from(new Set(entries.map((e) => e.media.type))), [entries])
+  const baseItems = useMemo<DisplayItem[]>(() => {
+    if (filter === 'downloaded') {
+      const entriesById = new Map(entries.map((entry) => [entry.media.id, entry]))
+      return [...downloadedByMedia.values()]
+        .map((summary) => {
+          const entry = entriesById.get(summary.media.id)
+          return {
+            media: entry?.media ?? summary.media,
+            status: entry?.status,
+            updatedAt: summary.latestAt,
+            downloaded: summary
+          }
+        })
+        .sort((a, b) => b.updatedAt - a.updatedAt)
+    }
+    return entries.map((entry) => ({
+      media: entry.media,
+      status: entry.status,
+      updatedAt: entry.updatedAt ?? 0,
+      downloaded: downloadedByMedia.get(entry.media.id)
+    }))
+  }, [entries, downloadedByMedia, filter])
+
+  const availableTypes = useMemo(() => Array.from(new Set(baseItems.map((e) => e.media.type))), [baseItems])
 
   const filtered = useMemo(() => {
-    let list = entries
+    let list = baseItems
 
-    if (filter !== 'all') {
+    if (filter !== 'all' && filter !== 'downloaded') {
       list = list.filter((e) => e.status === filter)
     }
 
@@ -95,21 +187,36 @@ export function LibraryView({ runtime }: { runtime: AppRuntime }) {
     if (sortBy === 'title') {
       list = [...list].sort((a, b) => a.media.title.localeCompare(b.media.title))
     } else if (sortBy === 'status') {
-      list = [...list].sort(
-        (a, b) => STATUS_SORT_ORDER[a.status] - STATUS_SORT_ORDER[b.status] || a.media.title.localeCompare(b.media.title)
-      )
+      list = [...list].sort((a, b) => {
+        const rankA = a.status ? STATUS_SORT_ORDER[a.status] : 99
+        const rankB = b.status ? STATUS_SORT_ORDER[b.status] : 99
+        return rankA - rankB || a.media.title.localeCompare(b.media.title)
+      })
     }
 
     return list
-  }, [entries, filter, typeFilter, searchQuery, sortBy])
+  }, [baseItems, filter, typeFilter, searchQuery, sortBy])
+
+  const hasAnyContent = entries.length > 0 || downloadedByMedia.size > 0
 
   return (
     <Page wide>
       <PageHeader title={t('nav.library')}>
         {runtime.downloads && (
-          <Btn variant="ghost" onClick={() => navigate({ name: 'downloads' })} aria-label={t('downloads.title')} title={t('downloads.title')}>
+          <Btn
+            variant="ghost"
+            onClick={() => navigate({ name: 'downloads' })}
+            aria-label={t('downloads.title')}
+            title={t('downloads.title')}
+            className="gap-1.5"
+          >
             <Icon name="download" size={16} />
             <span className="hidden sm:inline">{t('downloads.title')}</span>
+            {activeQueueCount > 0 && (
+              <span className="rounded-full bg-accent px-1.5 py-0.5 text-[10px] font-bold leading-none text-white">
+                {activeQueueCount}
+              </span>
+            )}
           </Btn>
         )}
         <Btn variant="ghost" onClick={refresh} aria-label={t('common.refresh')} title={t('common.refresh')}>
@@ -122,6 +229,14 @@ export function LibraryView({ runtime }: { runtime: AppRuntime }) {
         <Chip active={filter === 'all'} onClick={() => setFilter('all')}>
           {t('library.all')} · {entries.length}
         </Chip>
+        {runtime.downloads && (
+          <Chip active={filter === 'downloaded'} onClick={() => setFilter('downloaded')}>
+            <span className="inline-flex items-center gap-1.5">
+              <Icon name="download" size={13} />
+              {t('library.downloaded')} · {downloadedByMedia.size}
+            </span>
+          </Chip>
+        )}
         {STATUSES.map((s) => (
           <Chip key={s} active={filter === s} onClick={() => setFilter(s)}>
             {t(libraryStatusFilterKey(s))} · {counts[s] ?? 0}
@@ -129,7 +244,7 @@ export function LibraryView({ runtime }: { runtime: AppRuntime }) {
         ))}
       </div>
 
-      {entries.length > 0 && (
+      {hasAnyContent && (
         <div className="mb-5 flex flex-wrap items-center gap-2 sm:gap-3">
           <div className="relative min-w-44 flex-1 sm:max-w-xs">
             <Icon name="search" size={16} className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-faint" />
@@ -206,9 +321,11 @@ export function LibraryView({ runtime }: { runtime: AppRuntime }) {
         </Banner>
       )}
 
-      {loading && entries.length === 0 ? (
+      {loading && !hasAnyContent ? (
         <MediaGridSkeleton count={12} />
-      ) : entries.length === 0 ? (
+      ) : filter === 'downloaded' && downloadedByMedia.size === 0 ? (
+        <EmptyState icon="download" title={t('library.downloadedEmptyTitle')} hint={t('library.downloadedEmptyHint')} />
+      ) : !hasAnyContent ? (
         <div className="flex flex-col items-center gap-4 rounded-2xl border border-dashed border-line px-6 py-14 text-center">
           <div className="grid size-12 place-items-center rounded-2xl bg-surface-2 text-muted">
             <Icon name="library" size={22} />
@@ -226,8 +343,17 @@ export function LibraryView({ runtime }: { runtime: AppRuntime }) {
         <EmptyState icon="search" title={t('library.noMatchesTitle')} hint={t('library.noMatchesHint')} />
       ) : (
         <MediaGrid>
-          {filtered.map((e) => (
-            <MediaCard key={e.media.id} media={e.media} />
+          {filtered.map((item) => (
+            <MediaCard
+              key={item.media.id}
+              media={item.media}
+              badge={item.downloaded ? String(item.downloaded.count) : undefined}
+              subtitleExtra={
+                filter === 'downloaded' && item.downloaded
+                  ? formatBytes(item.downloaded.totalBytes, locale)
+                  : undefined
+              }
+            />
           ))}
         </MediaGrid>
       )}
