@@ -87,12 +87,14 @@ export function isHlsMasterPlaylist(text: string): boolean {
   return /(?:^|\r?\n)#EXT-X-STREAM-INF:/m.test(text)
 }
 
-function parseResolutionHeight(resolution?: string): number | undefined {
-  if (!resolution) return undefined
-  const match = resolution.match(/^\d+x(\d+)$/i)
-  if (!match?.[1]) return undefined
-  const height = Number(match[1])
-  return Number.isFinite(height) && height > 0 ? height : undefined
+function normalizeResolution(resolution?: string): { resolution?: string; height?: number } {
+  if (!resolution) return {}
+  const match = resolution.trim().match(/^(\d+)x(\d+)$/i)
+  if (!match?.[1] || !match[2]) return {}
+  const width = Number(match[1])
+  const height = Number(match[2])
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return {}
+  return { resolution: `${width}x${height}`, height }
 }
 
 export function parseHlsMaster(text: string, baseUrl: string): ParsedHlsMaster {
@@ -105,6 +107,15 @@ export function parseHlsMaster(text: string, baseUrl: string): ParsedHlsMaster {
   for (const rawLine of lines) {
     const line = rawLine.trim()
     if (!line) continue
+    if (line.startsWith('#EXT-X-SESSION-KEY:')) {
+      const attrs = parseHlsAttributes(line.slice('#EXT-X-SESSION-KEY:'.length))
+      const method = (attrs.METHOD ?? 'NONE').toUpperCase()
+      const keyFormat = attrs.KEYFORMAT?.trim().toLowerCase()
+      if (method !== 'NONE' && (method !== 'AES-128' || (keyFormat && keyFormat !== 'identity'))) {
+        throw new DownloadUnsupportedError('drm', `DRM-protected HLS (${method}) cannot be downloaded.`)
+      }
+      continue
+    }
     if (line.startsWith('#EXT-X-MEDIA:')) {
       const attrs = parseHlsAttributes(line.slice('#EXT-X-MEDIA:'.length))
       const type = attrs.TYPE
@@ -132,8 +143,7 @@ export function parseHlsMaster(text: string, baseUrl: string): ParsedHlsMaster {
     if (line.startsWith('#')) continue
     if (pendingVariant) {
       const bandwidth = Number(pendingVariant.BANDWIDTH) || 0
-      const resolution = pendingVariant.RESOLUTION || undefined
-      const height = parseResolutionHeight(resolution)
+      const { resolution, height } = normalizeResolution(pendingVariant.RESOLUTION)
       const label = formatQualityLabel(height, bandwidth, 'HLS')
       rawVariants.push({
         uri: resolveHttpUrl(line, baseUrl).href,
@@ -298,17 +308,27 @@ export function parseHlsMediaPlaylist(
       if (!attrs.URI) continue
       const mapUrl = resolveHttpUrl(attrs.URI, baseUrl)
       const range = attrs.BYTERANGE ? parseByteRangeSpec(attrs.BYTERANGE, 0) : undefined
+      const candidate: SegmentDownloadItem = {
+        url: mapUrl.href,
+        rangeStart: range?.start,
+        rangeLength: range?.length,
+        duration: 0,
+        keyUrl: currentKey?.url,
+        keyIv: currentKey ? (currentKey.iv ?? mediaSequenceToIv(mediaSequence)) : undefined,
+        keySendHeaders: currentKey?.sendHeaders,
+        sendHeaders: hasHeaders && isSameSiteUrl(mapUrl, referenceUrl)
+      }
       if (!initSegment) {
-        initSegment = {
-          url: mapUrl.href,
-          rangeStart: range?.start,
-          rangeLength: range?.length,
-          duration: 0,
-          keyUrl: currentKey?.url,
-          keyIv: currentKey ? (currentKey.iv ?? mediaSequenceToIv(mediaSequence)) : undefined,
-          keySendHeaders: currentKey?.sendHeaders,
-          sendHeaders: hasHeaders && isSameSiteUrl(mapUrl, referenceUrl)
-        }
+        initSegment = candidate
+      } else if (
+        initSegment.url !== candidate.url
+        || initSegment.rangeStart !== candidate.rangeStart
+        || initSegment.rangeLength !== candidate.rangeLength
+      ) {
+        throw new DownloadUnsupportedError(
+          'unsupported',
+          'HLS playlists with multiple initialization maps are not supported.'
+        )
       }
       continue
     }
@@ -363,8 +383,11 @@ export function parseHlsMediaPlaylist(
 }
 
 function selectAudioRendition(renditions: HlsMediaRendition[], groupId: string): HlsMediaRendition | undefined {
-  const candidates = renditions.filter((r) => r.groupId === groupId && !!r.uri)
-  return candidates.find((r) => r.isDefault) ?? candidates.find((r) => r.autoselect) ?? candidates[0]
+  // Select across ALL renditions in the group first: per RFC 8216 a DEFAULT=YES
+  // rendition without a URI means default audio is muxed in the video stream.
+  const group = renditions.filter((r) => r.groupId === groupId)
+  const preferred = group.find((r) => r.isDefault) ?? group.find((r) => r.autoselect) ?? group[0]
+  return preferred?.uri ? preferred : undefined
 }
 
 function selectSubtitleRenditions(renditions: HlsMediaRendition[], groupId: string): HlsMediaRendition[] {
@@ -395,7 +418,9 @@ export async function probeHlsStream(
   fetchPlaylist: PlaylistFetcher
 ): Promise<VideoDownloadOption[]> {
   const fetched = await fetchPlaylist(stream.url, stream.headers)
-  const referenceUrl = new URL(fetched.finalUrl)
+  // Anchor same-site header forwarding to the plugin-declared stream URL rather
+  // than a cross-site redirect destination.
+  const referenceUrl = new URL(stream.url)
   const hasHeaders = !!stream.headers && Object.keys(stream.headers).length > 0
 
   if (isHlsMasterPlaylist(fetched.body)) {
@@ -434,10 +459,14 @@ export async function buildHlsDownloadPlan(
   fetchPlaylist: PlaylistFetcher
 ): Promise<SegmentDownloadPlan> {
   const fetched = await fetchPlaylist(stream.url, stream.headers)
-  const referenceUrl = new URL(fetched.finalUrl)
+  const referenceUrl = new URL(stream.url)
   const hasHeaders = !!stream.headers && Object.keys(stream.headers).length > 0
 
   if (!isHlsMasterPlaylist(fetched.body)) {
+    const declaredQuality = stream.quality?.trim() || 'HLS'
+    if (selectedQuality !== declaredQuality) {
+      throw new Error(`HLS quality not found: ${selectedQuality}`)
+    }
     const media = parseHlsMediaPlaylist(fetched.body, fetched.finalUrl, referenceUrl, hasHeaders, 'video')
     const track: SegmentTrackPlan = {
       kind: 'video',

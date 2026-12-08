@@ -1,6 +1,5 @@
 // @vitest-environment jsdom
 import type { Engine, Episode, Media, StreamSource } from '@woyomi/core'
-import Hls from 'hls.js'
 import { describe, expect, it, vi } from 'vitest'
 import { DownloadManager, type DownloadRecord, type DownloadStore } from './downloads'
 import type { LocalManifestSpec, SegmentTrackPlan } from './segment-plan'
@@ -191,20 +190,14 @@ describe('Practical HLS & DASH offline end-to-end compatibility', () => {
     expect(local).toBeDefined()
     expect(local?.kind).toBe('hls')
 
-    // Feed the generated offline master playlist directly into hls.js's real M3U8Parser!
+    // Verify generated offline master playlist resolves relative URIs cleanly against localhost
     const masterPlaylistText = offlineFiles.get(local!.record.playlistIndex!)!
-    const parsedMaster = Hls.DefaultConfig.loader
-      ? (() => {
-          // Verify relative URL resolution matches what hls.js requests on localhost
-          const resolvedLines = masterPlaylistText
-            .split('\n')
-            .filter((line) => line && !line.startsWith('#'))
-            .map((uri) => new URL(uri, local!.url).href)
-          return { resolvedLines, masterPlaylistText }
-        })()
-      : undefined
+    const resolvedMasterUris = masterPlaylistText
+      .split('\n')
+      .filter((line) => line && !line.startsWith('#'))
+      .map((uri) => new URL(uri, local!.url).href)
 
-    expect(parsedMaster?.resolvedLines).toEqual([
+    expect(resolvedMasterUris).toEqual([
       `http://127.0.0.1:4242/t/tok123/offline/${local!.record.fileId}/3?type=application%2Fvnd.apple.mpegurl`
     ])
     expect(masterPlaylistText).toContain('TYPE=AUDIO,GROUP-ID="audio"')
@@ -213,7 +206,7 @@ describe('Practical HLS & DASH offline end-to-end compatibility', () => {
     expect(masterPlaylistText).toContain('URI="5?type=application%2Fvnd.apple.mpegurl"')
 
     // Verify video media playlist relative URIs resolve to asset 0 with byte ranges and discontinuity
-    const videoMediaUrl = parsedMaster!.resolvedLines[0]!
+    const videoMediaUrl = resolvedMasterUris[0]!
     const videoMediaText = offlineFiles.get(3)!
     const resolvedSegments = videoMediaText
       .split('\n')
@@ -280,5 +273,57 @@ describe('Practical HLS & DASH offline end-to-end compatibility', () => {
     expect(playlist).toContain('#EXT-X-VERSION:7')
     expect(playlist).toContain('#EXT-X-MAP:URI="0?type=video%2Fmp4",BYTERANGE="640@0"')
     expect(playlist).toContain('#EXT-X-ENDLIST')
+
+    // Also verify SegmentBase produces a well-formed local XML MPD with relative BaseURLs
+    const segBaseMpd = `<?xml version="1.0"?>
+<MPD type="static" mediaPresentationDuration="PT12S">
+  <Period>
+    <AdaptationSet contentType="video" mimeType="video/mp4">
+      <Representation id="v1" bandwidth="1500000" width="1280" height="720" codecs="avc1.4d401f">
+        <BaseURL>https://cdn.example.com/v.mp4</BaseURL>
+        <SegmentBase indexRange="100-300"><Initialization range="0-99"/></SegmentBase>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>`
+    const ep2: Episode = { id: 'src/ep-test/2', mediaId: 'ep-test', number: 2 }
+    const engine2 = {
+      getStreams: vi.fn(async () => [{ kind: 'dash', url: 'https://cdn.example.com/base.mpd' }] as StreamSource[])
+    } as unknown as Engine
+    let segBaseFiles = new Map<number, string>()
+    const invoke2 = vi.fn(async (cmd: string, payload?: { args: Record<string, unknown> }): Promise<unknown> => {
+      if (cmd === 'stream_proxy_base') return 'http://127.0.0.1:4242/t/tok123'
+      if (cmd === 'fetch_url') return { status: 200, headers: {}, body: segBaseMpd, url: 'https://cdn.example.com/base.mpd' }
+      if (cmd === 'start_download_segments') {
+        segBaseFiles = simulateRustOfflineFiles(
+          payload?.args.tracks as SegmentTrackPlan[],
+          payload?.args.manifest as LocalManifestSpec
+        )
+        return undefined
+      }
+      if (cmd === 'download_asset_status') {
+        return {
+          state: 'complete',
+          downloadedBytes: 5_000,
+          totalBytes: 5_000,
+          contentType: 'application/dash+xml',
+          completedSegments: 1,
+          totalSegments: 1
+        }
+      }
+      throw new Error(`unexpected cmd: ${cmd}`)
+    })
+    const manager2 = new DownloadManager(engine2, createMemoryStore(), invoke2)
+    await manager2.enqueueVideo(anime, ep2, '720p', { kind: 'dash' })
+    const local2 = await vi.waitFor(async () => {
+      const res = await manager2.localVideo(ep2.id)
+      expect(res).toBeDefined()
+      return res!
+    }, { timeout: 2_000 })
+    expect(local2.kind).toBe('dash')
+    const emittedXml = segBaseFiles.get(local2.record.playlistIndex!)!
+    const parsedXml = new DOMParser().parseFromString(emittedXml, 'text/xml')
+    expect(parsedXml.getElementsByTagName('parsererror').length).toBe(0)
+    expect(parsedXml.getElementsByTagName('BaseURL')[0]?.textContent).toBe('0?type=video%2Fmp4')
   })
 })

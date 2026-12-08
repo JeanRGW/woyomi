@@ -451,7 +451,10 @@ export function MediaCard({
       <div className="relative overflow-hidden rounded-xl ring-1 ring-white/5 transition-all duration-200 group-hover:ring-2 group-hover:ring-accent/70">
         <CoverArt media={media} className="transition-transform duration-200 group-hover:scale-[1.04]" />
         {badge && (
-          <span className="pointer-events-none absolute right-1.5 top-1.5 inline-flex items-center gap-1 rounded-md bg-black/75 px-1.5 py-0.5 text-[10px] font-bold text-white shadow-sm backdrop-blur-sm">
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute right-1.5 top-1.5 inline-flex items-center gap-1 rounded-md bg-black/75 px-1.5 py-0.5 text-[10px] font-bold text-white shadow-sm backdrop-blur-sm"
+          >
             <Icon name="download" size={10} />
             {badge}
           </span>

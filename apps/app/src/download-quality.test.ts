@@ -194,5 +194,24 @@ describe('download-quality preferences', () => {
       reason: 'audioUnavailable',
       missingAudioMode: 'dub'
     })
+
+    // Untagged sources (no dub/sub markers) do not trip audioUnavailable when Always Dub is configured
+    const untagged = [opt('1080p', 1080), opt('720p', 720)]
+    expect(resolveAutoDownloadQuality(untagged, undefined, [HIGHEST_QUALITY_TOKEN], 'dub')).toMatchObject({
+      action: 'auto',
+      option: { quality: '1080p' }
+    })
+
+    // Comma delimiter & feminine Portuguese forms (dublada / legendada) are classified accurately
+    expect(classifyOptionAudio({ quality: 'Dub, 1080p', label: 'Dub, 1080p' })).toBe('dub')
+    expect(classifyOptionAudio({ quality: '1080p Dublada', label: '1080p Dublada' })).toBe('dub')
+    expect(classifyOptionAudio({ quality: '720p Legendada', label: '720p Legendada' })).toBe('sub')
+
+    // One-time audioUnavailable fallback with audioMode='any' preserves previously saved audioMode
+    const savedDubPref = { order: [HIGHEST_QUALITY_TOKEN], audioMode: 'dub' as const, knownMaxRank: 1_080_000_000_000 }
+    const mergedFallback = mergeQualityPreference(savedDubPref, subOnly[0]!, subOnly, 'audioUnavailable', {
+      audioMode: 'any'
+    })
+    expect(mergedFallback.audioMode).toBe('dub')
   })
 })

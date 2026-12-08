@@ -53,8 +53,10 @@ const APP_PREFS_NS = '__app'
 const DEFAULT_ORDER_KEY = 'downloads.defaultQualityOrder'
 const DEFAULT_AUDIO_MODE_KEY = 'downloads.defaultAudioMode'
 
-const DUB_PATTERN = /(?:^|[\s([\-_/·])(?:dub|dublado|dublados|dubbed|dubbing|pt-?br\s*dub|eng\s*dub)(?:$|[\s)\]\-_/·])/i
-const SUB_PATTERN = /(?:^|[\s([\-_/·])(?:sub|subbed|subtitled|legendado|legendados|leg)(?:$|[\s)\]\-_/·])/i
+const DUB_PATTERN =
+  /(?:^|[\s([\-_/,·])(?:dub|dublado|dublada|dublados|dubladas|dubbed|dubbing|pt-?br\s*dub|eng\s*dub)(?:$|[\s)\]\-_/,·])/i
+const SUB_PATTERN =
+  /(?:^|[\s([\-_/,·])(?:sub|subbed|subtitled|legendado|legendada|legendados|legendadas|leg)(?:$|[\s)\]\-_/,·])/i
 
 function scopePrefKey(scope: DownloadQualityScope, id: string): string {
   return `downloads.qualityPref.${scope}:${id}`
@@ -242,17 +244,21 @@ export function resolveAutoDownloadQuality(
     return { action: 'prompt', reason: 'initial', options: [] }
   }
 
+  const { hasDub, hasSub } = detectAvailableAudioModes(options)
+  const hasTaggedAudio = hasDub || hasSub
+
   if (effectivePref) {
     const { pref, scope } = effectivePref
-    const desiredAudioMode = pref.audioMode ?? defaultAudioMode
-    const pool = filterOptionsByAudio(options, desiredAudioMode, pref.audio)
+    const rawAudioMode = pref.audioMode ?? defaultAudioMode
+    const effectiveAudioMode = hasTaggedAudio ? rawAudioMode : 'any'
+    const pool = filterOptionsByAudio(options, effectiveAudioMode, pref.audio)
 
-    if (pool.length === 0 && desiredAudioMode !== 'any') {
+    if (pool.length === 0 && effectiveAudioMode !== 'any') {
       return {
         action: 'prompt',
         reason: 'audioUnavailable',
         options,
-        missingAudioMode: desiredAudioMode
+        missingAudioMode: effectiveAudioMode
       }
     }
 
@@ -277,7 +283,7 @@ export function resolveAutoDownloadQuality(
       const ordered = [
         highestOption,
         ...(matched && matched.id !== highestOption.id ? [matched] : []),
-        ...effectivePool.filter((o) => o.id !== highestOption.id && o.id !== matched?.id)
+        ...options.filter((o) => o.id !== highestOption.id && o.id !== matched?.id)
       ]
       return {
         action: 'prompt',
@@ -294,19 +300,20 @@ export function resolveAutoDownloadQuality(
     return {
       action: 'prompt',
       reason: 'unavailable',
-      options: effectivePool,
+      options,
       missingQuality: pref.order[0]
     }
   }
 
   if (defaultOrder.length > 0) {
-    const pool = filterOptionsByAudio(options, defaultAudioMode)
-    if (pool.length === 0 && defaultAudioMode !== 'any') {
+    const effectiveAudioMode = hasTaggedAudio ? defaultAudioMode : 'any'
+    const pool = filterOptionsByAudio(options, effectiveAudioMode)
+    if (pool.length === 0 && effectiveAudioMode !== 'any') {
       return {
         action: 'prompt',
         reason: 'audioUnavailable',
         options,
-        missingAudioMode: defaultAudioMode
+        missingAudioMode: effectiveAudioMode
       }
     }
     const effectivePool = pool.length > 0 ? pool : options
@@ -319,7 +326,7 @@ export function resolveAutoDownloadQuality(
     return {
       action: 'prompt',
       reason: 'unavailable',
-      options: effectivePool,
+      options,
       missingQuality: defaultOrder[0]
     }
   }
@@ -334,7 +341,12 @@ export function mergeQualityPreference(
   reason: QualityPromptReason,
   opts?: { asHighest?: boolean; audioMode?: AudioPreferenceMode }
 ): DownloadQualityPref {
-  const audioMode = opts?.audioMode ?? previous?.audioMode
+  // On a one-time audioUnavailable fallback where the user didn't pick a new
+  // explicit dub/sub mode, preserve their previously saved audioMode.
+  const audioMode =
+    reason === 'audioUnavailable' && (!opts?.audioMode || opts.audioMode === 'any')
+      ? previous?.audioMode
+      : (opts?.audioMode ?? previous?.audioMode)
   const rankPool = filterOptionsByAudio(availableOptions, audioMode, chosen.audio)
   const effectiveRankPool = rankPool.length > 0 ? rankPool : availableOptions
   const seenMaxRank = effectiveRankPool.reduce((max, option) => Math.max(max, option.sortRank), 0)

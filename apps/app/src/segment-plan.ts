@@ -75,7 +75,6 @@ export function formatQualityLabel(height?: number, bandwidth?: number, fallback
   if (height !== undefined && Number.isFinite(height) && height > 0) {
     return `${Math.round(height)}p`
   }
-  if (fallback && fallback.trim()) return fallback.trim()
   if (bandwidth !== undefined && Number.isFinite(bandwidth) && bandwidth > 0) {
     if (bandwidth >= 1_000_000) {
       const mbps = (bandwidth / 1_000_000).toFixed(1).replace(/\.0$/, '')
@@ -83,6 +82,7 @@ export function formatQualityLabel(height?: number, bandwidth?: number, fallback
     }
     return `${Math.max(1, Math.round(bandwidth / 1000))} kbps`
   }
+  if (fallback && fallback.trim()) return fallback.trim()
   return 'Auto'
 }
 

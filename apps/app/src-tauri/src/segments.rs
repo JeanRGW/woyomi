@@ -1,15 +1,16 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{watch, Mutex};
 
 use crate::aes128::decrypt_cbc_pkcs7;
 use crate::{
-    allowed_content_type, downloads_root, require_main_webview, validate_file_id,
+    allowed_content_type, downloads_root, is_same_site_url, require_main_webview, validate_file_id,
     validate_target_url, AppState, DownloadAssetStatus, DownloadJob, DownloadKey, DownloadState,
     STRIPPED_FETCH_HEADERS,
 };
@@ -18,10 +19,13 @@ const MAX_TRACKS: usize = 16;
 const MAX_TOTAL_SEGMENTS: usize = 20_000;
 const MAX_MANIFEST_XML_BYTES: usize = 512 * 1024;
 const MAX_BUFFERED_SEGMENT_BYTES: usize = 64 * 1024 * 1024;
+/// Soft cap on total buffered (downloaded but not yet written) bytes in memory.
+const MAX_BUFFERED_WINDOW_BYTES: usize = 48 * 1024 * 1024;
 const MAX_KEY_BYTES: usize = 64;
 const SEGMENT_CONCURRENCY: usize = 4;
 const MAX_INFLIGHT_WINDOW: usize = 8;
 const MAX_SEGMENT_ATTEMPTS: usize = 3;
+const MAX_SEGMENT_REDIRECTS: usize = 10;
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -118,6 +122,18 @@ struct TrackDownloadResult {
     segments: Vec<RecordedSegment>,
 }
 
+fn is_valid_resolution(value: &str) -> bool {
+    let Some((w, h)) = value.split_once('x').or_else(|| value.split_once('X')) else {
+        return false;
+    };
+    !w.is_empty()
+        && !h.is_empty()
+        && w.len() <= 6
+        && h.len() <= 6
+        && w.bytes().all(|b| b.is_ascii_digit())
+        && h.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn validate_segment_item(item: &SegmentDownloadItem) -> Result<(), String> {
     validate_target_url(&item.url, false)?;
     match (item.range_start, item.range_length) {
@@ -173,6 +189,11 @@ pub(crate) fn validate_segment_plan(
         if !allowed_content_type(&track.media_type) {
             return Err(format!("unsupported track media type: {}", track.media_type));
         }
+        if let Some(res) = track.resolution.as_deref().filter(|r| !r.is_empty()) {
+            if !is_valid_resolution(res) {
+                return Err(format!("invalid track resolution: {res}"));
+            }
+        }
         if !used_indices.insert(track.asset_index) {
             return Err(format!("duplicate download asset index: {}", track.asset_index));
         }
@@ -226,7 +247,7 @@ pub(crate) async fn start_download_segments_impl(
     let directory = downloads_root(&app)?.join(&args.file_id);
     let key: DownloadKey = (args.file_id.clone(), args.index);
     let (cancel, cancelled) = watch::channel(false);
-    let client = state.download_client.clone();
+    let client = state.segment_client.clone();
     let jobs = state.jobs.clone();
 
     let mut job_map = jobs.lock().await;
@@ -263,6 +284,7 @@ pub(crate) async fn start_download_segments_impl(
 
     tauri::async_runtime::spawn(async move {
         let mut part_files: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut committed_finals: Vec<PathBuf> = Vec::new();
         let outcome = run_segment_download(
             client,
             jobs.clone(),
@@ -273,6 +295,7 @@ pub(crate) async fn start_download_segments_impl(
             manifest,
             directory,
             &mut part_files,
+            &mut committed_finals,
             false,
         )
         .await;
@@ -282,6 +305,13 @@ pub(crate) async fn start_download_segments_impl(
                 if let Err(rm_err) = tokio::fs::remove_file(part_path).await {
                     if rm_err.kind() != std::io::ErrorKind::NotFound {
                         eprintln!("downloads: clean up partial segment file: {rm_err}");
+                    }
+                }
+            }
+            for final_path in &committed_finals {
+                if let Err(rm_err) = tokio::fs::remove_file(final_path).await {
+                    if rm_err.kind() != std::io::ErrorKind::NotFound {
+                        eprintln!("downloads: roll back committed segment file: {rm_err}");
                     }
                 }
             }
@@ -312,6 +342,7 @@ async fn run_segment_download(
     manifest: LocalManifestSpec,
     directory: PathBuf,
     part_files: &mut Vec<(PathBuf, PathBuf)>,
+    committed_finals: &mut Vec<PathBuf>,
     allow_private: bool,
 ) -> Result<(), String> {
     if *cancelled.borrow() {
@@ -334,10 +365,12 @@ async fn run_segment_download(
         let final_path = directory.join(track.asset_index.to_string());
         part_files.push((part_path.clone(), final_path));
 
-        let result = if track.init_segment.is_none()
+        let is_single_streaming = track.init_segment.is_none()
             && track.segments.len() == 1
             && track.segments[0].key_url.is_none()
-        {
+            && track.kind != SegmentTrackKind::Subtitle;
+
+        let result = if is_single_streaming {
             download_single_streaming_segment(
                 &client,
                 &jobs,
@@ -369,10 +402,7 @@ async fn run_segment_download(
             .await?
         };
 
-        if track.init_segment.is_none()
-            && track.segments.len() == 1
-            && track.segments[0].key_url.is_none()
-        {
+        if is_single_streaming {
             let seg_len = result.segments.first().map(|s| s.length).unwrap_or(0);
             total_downloaded_bytes = total_downloaded_bytes.saturating_add(seg_len);
             completed_segments = completed_segments.saturating_add(1);
@@ -447,11 +477,13 @@ async fn run_segment_download(
         return Err("download cancelled".to_string());
     }
 
-    // Atomically move all `.part` files into their final indices.
+    // Atomically move all `.part` files into their final indices, tracking committed
+    // paths so any partial failure cleans up cleanly.
     for (part_path, final_path) in part_files.iter() {
         tokio::fs::rename(part_path, final_path)
             .await
             .map_err(|e| format!("finish download: {e}"))?;
+        committed_finals.push(final_path.clone());
     }
 
     let mut jobs = jobs.lock().await;
@@ -530,12 +562,78 @@ fn build_segment_request(
     request
 }
 
+/// Follow up to `MAX_SEGMENT_REDIRECTS` 3xx redirects manually so we can validate
+/// every hop against SSRF rules AND strip custom headers whenever a redirect
+/// leaves the initial request's registrable site.
+async fn send_segment_following_redirects(
+    client: &reqwest::Client,
+    initial_raw_url: &str,
+    headers: &HashMap<String, String>,
+    initial_send_headers: bool,
+    range: Option<(u64, u64)>,
+    cancelled: &mut watch::Receiver<bool>,
+    allow_private: bool,
+) -> Result<reqwest::Response, String> {
+    let initial_url = validate_target_url(initial_raw_url, allow_private)?;
+    let mut current_url = initial_url.clone();
+    let mut send_headers = initial_send_headers;
+
+    for hop in 0..=MAX_SEGMENT_REDIRECTS {
+        let request = build_segment_request(client, current_url.clone(), headers, send_headers, range);
+        let response = tokio::select! {
+            res = request.send() => res.map_err(|e| format!("download failed: {e}"))?,
+            _ = cancelled.changed() => return Err("download cancelled".to_string()),
+        };
+        if response.status().is_redirection() {
+            if hop >= MAX_SEGMENT_REDIRECTS {
+                return Err("too many redirects while downloading segment".to_string());
+            }
+            let Some(location) = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            else {
+                return Ok(response);
+            };
+            let next_raw = current_url
+                .join(location)
+                .map_err(|e| format!("invalid redirect url: {e}"))?;
+            let next_url = validate_target_url(next_raw.as_str(), allow_private)?;
+            if send_headers && !is_same_site_url(&next_url, &initial_url) {
+                send_headers = false;
+            }
+            current_url = next_url;
+            continue;
+        }
+        return Ok(response);
+    }
+    unreachable!()
+}
+
+fn check_segment_status(status: reqwest::StatusCode, range: Option<(u64, u64)>) -> Result<(), String> {
+    if range.is_some() {
+        if status != reqwest::StatusCode::PARTIAL_CONTENT {
+            return Err(format!(
+                "byte-range request returned HTTP {status} (expected 206 Partial Content)"
+            ));
+        }
+        return Ok(());
+    }
+    if !status.is_success() {
+        return Err(format!("download returned HTTP {status}"));
+    }
+    Ok(())
+}
+
 fn is_transient_segment_error(msg: &str) -> bool {
     if msg.contains("download cancelled")
         || msg.contains("invalid url")
         || msg.contains("private targets")
         || msg.contains("exceeds limit")
         || msg.contains("AES-128")
+        || msg.contains("expected 206")
+        || msg.contains("media segment is empty")
+        || msg.contains("byte-range length mismatch")
         || msg.contains("HTTP 401")
         || msg.contains("HTTP 403")
         || msg.contains("HTTP 404")
@@ -551,7 +649,10 @@ fn is_transient_segment_error(msg: &str) -> bool {
         || msg.contains("truncated")
 }
 
-async fn sleep_or_cancel(duration: Duration, cancelled: &mut watch::Receiver<bool>) -> Result<(), String> {
+async fn sleep_or_cancel(
+    duration: Duration,
+    cancelled: &mut watch::Receiver<bool>,
+) -> Result<(), String> {
     tokio::select! {
         _ = tokio::time::sleep(duration) => Ok(()),
         _ = cancelled.changed() => Err("download cancelled".to_string()),
@@ -591,6 +692,9 @@ async fn download_single_streaming_segment(
         .await;
         match result {
             Ok(written) => {
+                if written == 0 {
+                    return Err("media segment is empty".to_string());
+                }
                 return Ok(TrackDownloadResult {
                     init_range: None,
                     segments: vec![RecordedSegment {
@@ -630,16 +734,27 @@ async fn stream_segment_once(
     report_exact_total: bool,
     allow_private: bool,
 ) -> Result<u64, String> {
-    let url = validate_target_url(&item.url, allow_private)?;
-    let request = build_segment_request(client, url, headers, item.send_headers, range);
-    let mut response = tokio::select! {
-        res = request.send() => res.map_err(|e| format!("download failed: {e}"))?,
-        _ = cancelled.changed() => return Err("download cancelled".to_string()),
-    };
-    if !response.status().is_success() {
-        return Err(format!("download returned HTTP {}", response.status()));
-    }
+    let mut response = send_segment_following_redirects(
+        client,
+        &item.url,
+        headers,
+        item.send_headers,
+        range,
+        cancelled,
+        allow_private,
+    )
+    .await?;
+    check_segment_status(response.status(), range)?;
     let expected_bytes = response.content_length();
+    if let Some((_, expected_range_len)) = range {
+        if let Some(len) = expected_bytes {
+            if len != expected_range_len {
+                return Err(format!(
+                    "byte-range length mismatch: expected {expected_range_len}, got {len}"
+                ));
+            }
+        }
+    }
     if report_exact_total {
         let mut guard = jobs.lock().await;
         if let Some(job) = guard.get_mut(key) {
@@ -661,6 +776,13 @@ async fn stream_segment_once(
         let Some(chunk) = chunk else {
             break;
         };
+        if let Some((_, expected_range_len)) = range {
+            if written.saturating_add(chunk.len() as u64) > expected_range_len {
+                return Err(format!(
+                    "byte-range length mismatch: exceeded expected {expected_range_len} bytes"
+                ));
+            }
+        }
         file.write_all(&chunk)
             .await
             .map_err(|e| format!("write download: {e}"))?;
@@ -676,7 +798,13 @@ async fn stream_segment_once(
     if *cancelled.borrow() {
         return Err("download cancelled".to_string());
     }
-    if let Some(expected) = expected_bytes {
+    if let Some((_, expected_range_len)) = range {
+        if written != expected_range_len {
+            return Err(format!(
+                "download truncated: received {written} of {expected_range_len} bytes"
+            ));
+        }
+    } else if let Some(expected) = expected_bytes {
         if written != expected {
             return Err(format!(
                 "download truncated: received {written} of {expected} bytes"
@@ -702,13 +830,17 @@ async fn resolve_aes_key(
         return Ok(*cached);
     }
     for attempt in 1..=MAX_SEGMENT_ATTEMPTS {
-        let url = validate_target_url(key_url, allow_private)?;
-        let request = build_segment_request(client, url, headers, send_headers, None);
         let attempt_res: Result<[u8; 16], String> = async {
-            let mut resp = tokio::select! {
-                res = request.send() => res.map_err(|e| format!("download failed: {e}"))?,
-                _ = cancelled.changed() => return Err("download cancelled".to_string()),
-            };
+            let mut resp = send_segment_following_redirects(
+                client,
+                key_url,
+                headers,
+                send_headers,
+                None,
+                cancelled,
+                allow_private,
+            )
+            .await?;
             if !resp.status().is_success() {
                 return Err(format!("download returned HTTP {}", resp.status()));
             }
@@ -754,22 +886,34 @@ async fn fetch_buffered_segment(
     item: SegmentDownloadItem,
     aes_key: Option<[u8; 16]>,
     mut cancelled: watch::Receiver<bool>,
+    in_flight_bytes: Arc<AtomicU64>,
     allow_private: bool,
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, u64), String> {
     let range = item.range_start.zip(item.range_length);
     for attempt in 1..=MAX_SEGMENT_ATTEMPTS {
+        let mut counted_bytes: u64 = 0;
         let attempt_res: Result<Vec<u8>, String> = async {
-            let url = validate_target_url(&item.url, allow_private)?;
-            let request = build_segment_request(&client, url, &headers, item.send_headers, range);
-            let mut resp = tokio::select! {
-                res = request.send() => res.map_err(|e| format!("download failed: {e}"))?,
-                _ = cancelled.changed() => return Err("download cancelled".to_string()),
-            };
-            let status = resp.status();
-            if !status.is_success() {
-                return Err(format!("download returned HTTP {status}"));
-            }
+            let mut resp = send_segment_following_redirects(
+                &client,
+                &item.url,
+                &headers,
+                item.send_headers,
+                range,
+                &mut cancelled,
+                allow_private,
+            )
+            .await?;
+            check_segment_status(resp.status(), range)?;
             let expected = resp.content_length();
+            if let Some((_, expected_range_len)) = range {
+                if let Some(len) = expected {
+                    if len != expected_range_len {
+                        return Err(format!(
+                            "byte-range length mismatch: expected {expected_range_len}, got {len}"
+                        ));
+                    }
+                }
+            }
             if let Some(len) = expected {
                 if len as usize > MAX_BUFFERED_SEGMENT_BYTES {
                     return Err(format!(
@@ -782,14 +926,32 @@ async fn fetch_buffered_segment(
                 res = resp.chunk() => res.map_err(|e| format!("read download: {e}"))?,
                 _ = cancelled.changed() => return Err("download cancelled".to_string()),
             } {
-                if buf.len() + chunk.len() > MAX_BUFFERED_SEGMENT_BYTES {
+                let next_len = buf.len() + chunk.len();
+                if next_len > MAX_BUFFERED_SEGMENT_BYTES {
                     return Err(format!(
                         "segment size exceeds limit {MAX_BUFFERED_SEGMENT_BYTES}"
                     ));
                 }
+                if let Some((_, expected_range_len)) = range {
+                    if next_len as u64 > expected_range_len {
+                        return Err(format!(
+                            "byte-range length mismatch: exceeded expected {expected_range_len} bytes"
+                        ));
+                    }
+                }
                 buf.extend_from_slice(&chunk);
+                let delta = chunk.len() as u64;
+                counted_bytes += delta;
+                in_flight_bytes.fetch_add(delta, Ordering::Relaxed);
             }
-            if let Some(expected_len) = expected {
+            if let Some((_, expected_range_len)) = range {
+                if buf.len() as u64 != expected_range_len {
+                    return Err(format!(
+                        "download truncated: received {} of {expected_range_len} bytes",
+                        buf.len()
+                    ));
+                }
+            } else if let Some(expected_len) = expected {
                 if buf.len() as u64 != expected_len {
                     return Err(format!(
                         "download truncated: received {} of {expected_len} bytes",
@@ -801,15 +963,20 @@ async fn fetch_buffered_segment(
                 let iv = item
                     .key_iv
                     .ok_or_else(|| "encrypted segment is missing IV".to_string())?;
-                return decrypt_cbc_pkcs7(&key_bytes, &iv, &buf);
+                return tokio::task::spawn_blocking(move || decrypt_cbc_pkcs7(&key_bytes, &iv, &buf))
+                    .await
+                    .map_err(|e| format!("AES-128 decrypt task failed: {e}"))?;
             }
             Ok(buf)
         }
         .await;
 
         match attempt_res {
-            Ok(bytes) => return Ok(bytes),
+            Ok(bytes) => return Ok((bytes, counted_bytes)),
             Err(err) => {
+                if counted_bytes > 0 {
+                    in_flight_bytes.fetch_sub(counted_bytes, Ordering::Relaxed);
+                }
                 if *cancelled.borrow()
                     || attempt >= MAX_SEGMENT_ATTEMPTS
                     || !is_transient_segment_error(&err)
@@ -842,6 +1009,7 @@ async fn download_buffered_track(
         .await
         .map_err(|e| format!("create partial download: {e}"))?;
     let mut offset: u64 = 0;
+    let in_flight_bytes = Arc::new(AtomicU64::new(0));
 
     let mut init_range = None;
     if let Some(init) = &track.init_segment {
@@ -860,17 +1028,22 @@ async fn download_buffered_track(
             ),
             None => None,
         };
-        let bytes = fetch_buffered_segment(
+        let (bytes, counted) = fetch_buffered_segment(
             client.clone(),
             headers.clone(),
             init.clone(),
             aes_key,
             cancelled.clone(),
+            in_flight_bytes.clone(),
             allow_private,
         )
         .await?;
+        in_flight_bytes.fetch_sub(counted, Ordering::Relaxed);
         if *cancelled.borrow() {
             return Err("download cancelled".to_string());
+        }
+        if bytes.is_empty() {
+            return Err("media segment is empty".to_string());
         }
         file.write_all(&bytes)
             .await
@@ -886,14 +1059,18 @@ async fn download_buffered_track(
     let mut recorded: Vec<RecordedSegment> = Vec::with_capacity(track.segments.len());
     let mut next_spawn: usize = 0;
     let mut next_write: usize = 0;
-    let mut ready: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
-    let mut join_set: tokio::task::JoinSet<(usize, Result<Vec<u8>, String>)> =
+    let mut ready: BTreeMap<usize, (Vec<u8>, u64)> = BTreeMap::new();
+    let mut buffered_bytes: usize = 0;
+    let mut join_set: tokio::task::JoinSet<(usize, Result<(Vec<u8>, u64), String>)> =
         tokio::task::JoinSet::new();
+    let mut progress_tick = tokio::time::interval(Duration::from_millis(250));
+    progress_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     while next_write < track.segments.len() {
         while next_spawn < track.segments.len()
             && join_set.len() < SEGMENT_CONCURRENCY
             && (next_spawn - next_write) < MAX_INFLIGHT_WINDOW
+            && (buffered_bytes < MAX_BUFFERED_WINDOW_BYTES || join_set.is_empty())
         {
             let seg = &track.segments[next_spawn];
             let aes_key = match &seg.key_url {
@@ -916,6 +1093,7 @@ async fn download_buffered_track(
             let headers_c = headers.clone();
             let seg_c = seg.clone();
             let cancel_c = cancelled.clone();
+            let inflight_c = in_flight_bytes.clone();
             join_set.spawn(async move {
                 (
                     idx,
@@ -925,6 +1103,7 @@ async fn download_buffered_track(
                         seg_c,
                         aes_key,
                         cancel_c,
+                        inflight_c,
                         allow_private,
                     )
                     .await,
@@ -938,6 +1117,12 @@ async fn download_buffered_track(
                 join_set.abort_all();
                 return Err("download cancelled".to_string());
             }
+            _ = progress_tick.tick() => {
+                let live_bytes = total_downloaded_bytes
+                    .saturating_add(in_flight_bytes.load(Ordering::Relaxed));
+                update_job_progress(jobs, key, live_bytes, *completed_segments).await;
+                continue;
+            }
             next = join_set.join_next() => next,
         };
 
@@ -945,19 +1130,30 @@ async fn download_buffered_track(
             return Err("segment download worker pool ended unexpectedly".to_string());
         };
         let (idx, segment_res) = res.map_err(|e| format!("segment worker failed: {e}"))?;
-        let data = match segment_res {
-            Ok(bytes) => bytes,
+        let (data, counted) = match segment_res {
+            Ok(pair) => pair,
             Err(err) => {
                 join_set.abort_all();
                 return Err(err);
             }
         };
-        ready.insert(idx, data);
+        buffered_bytes = buffered_bytes.saturating_add(data.len());
+        ready.insert(idx, (data, counted));
 
-        while let Some(bytes) = ready.remove(&next_write) {
+        while let Some((mut bytes, counted)) = ready.remove(&next_write) {
+            buffered_bytes = buffered_bytes.saturating_sub(bytes.len());
+            in_flight_bytes.fetch_sub(counted, Ordering::Relaxed);
             if *cancelled.borrow() {
                 join_set.abort_all();
                 return Err("download cancelled".to_string());
+            }
+            if bytes.is_empty() {
+                if track.kind == SegmentTrackKind::Subtitle {
+                    bytes = b"WEBVTT\n\n".to_vec();
+                } else {
+                    join_set.abort_all();
+                    return Err("media segment is empty".to_string());
+                }
             }
             file.write_all(&bytes)
                 .await
@@ -973,7 +1169,9 @@ async fn download_buffered_track(
             offset += len;
             *total_downloaded_bytes = total_downloaded_bytes.saturating_add(len);
             *completed_segments = completed_segments.saturating_add(1);
-            update_job_progress(jobs, key, *total_downloaded_bytes, *completed_segments).await;
+            let live_bytes = total_downloaded_bytes
+                .saturating_add(in_flight_bytes.load(Ordering::Relaxed));
+            update_job_progress(jobs, key, live_bytes, *completed_segments).await;
             next_write += 1;
         }
     }
@@ -1000,6 +1198,20 @@ fn sanitize_hls_attr(value: &str) -> String {
         .collect()
 }
 
+fn deduplicate_hls_name(raw: &str, used: &mut HashSet<String>) -> String {
+    let base = sanitize_hls_attr(raw);
+    if used.insert(base.clone()) {
+        return base;
+    }
+    for n in 2..=100 {
+        let candidate = format!("{base} ({n})");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+    base
+}
+
 fn render_media_playlist(
     asset_index: u32,
     media_type: &str,
@@ -1011,7 +1223,13 @@ fn render_media_playlist(
     let version = if init_range.is_some() { 7 } else { 4 };
     let max_duration = segments
         .iter()
-        .map(|s| if s.duration.is_finite() && s.duration > 0.0 { s.duration } else { 1.0 })
+        .map(|s| {
+            if s.duration.is_finite() && s.duration > 0.0 {
+                s.duration
+            } else {
+                1.0
+            }
+        })
         .fold(1.0_f64, f64::max);
     let target_duration = max_duration.ceil().max(1.0) as u64;
 
@@ -1067,16 +1285,14 @@ fn render_master_playlist(tracks: &[SegmentTrackPlan]) -> Result<String, String>
     out.push_str("#EXTM3U\n");
     out.push_str("#EXT-X-VERSION:7\n");
 
+    let default_audio_idx = audio_tracks.iter().position(|a| a.is_default).unwrap_or(0);
+    let mut used_audio_names = HashSet::new();
     for (idx, audio) in audio_tracks.iter().enumerate() {
         let pl_idx = audio
             .playlist_index
             .ok_or_else(|| "audio track missing playlistIndex".to_string())?;
-        let name = sanitize_hls_attr(audio.name.as_deref().unwrap_or("Audio"));
-        let is_default = if audio.is_default || idx == 0 {
-            "YES"
-        } else {
-            "NO"
-        };
+        let name = deduplicate_hls_name(audio.name.as_deref().unwrap_or("Audio"), &mut used_audio_names);
+        let is_default = if idx == default_audio_idx { "YES" } else { "NO" };
         let autoselect = if audio.autoselect || is_default == "YES" {
             "YES"
         } else {
@@ -1093,14 +1309,21 @@ fn render_master_playlist(tracks: &[SegmentTrackPlan]) -> Result<String, String>
         ));
     }
 
+    let mut used_sub_names = HashSet::new();
+    let mut has_default_sub = false;
     for (idx, sub) in subtitle_tracks.iter().enumerate() {
         let pl_idx = sub
             .playlist_index
             .ok_or_else(|| "subtitle track missing playlistIndex".to_string())?;
         let default_name = format!("Subtitle {}", idx + 1);
-        let name = sanitize_hls_attr(sub.name.as_deref().unwrap_or(&default_name));
-        let is_default = if sub.is_default { "YES" } else { "NO" };
-        let autoselect = if sub.autoselect || sub.is_default {
+        let name = deduplicate_hls_name(sub.name.as_deref().unwrap_or(&default_name), &mut used_sub_names);
+        let is_default = if sub.is_default && !has_default_sub {
+            has_default_sub = true;
+            "YES"
+        } else {
+            "NO"
+        };
+        let autoselect = if sub.autoselect || is_default == "YES" {
             "YES"
         } else {
             "NO"
@@ -1118,8 +1341,12 @@ fn render_master_playlist(tracks: &[SegmentTrackPlan]) -> Result<String, String>
 
     let bandwidth = video.bandwidth.unwrap_or(1_000_000).max(1);
     out.push_str(&format!("#EXT-X-STREAM-INF:BANDWIDTH={bandwidth}"));
-    if let Some(res) = video.resolution.as_deref().filter(|r| !r.is_empty()) {
-        out.push_str(&format!(",RESOLUTION={}", sanitize_hls_attr(res)));
+    if let Some(res) = video
+        .resolution
+        .as_deref()
+        .filter(|r| is_valid_resolution(r))
+    {
+        out.push_str(&format!(",RESOLUTION={res}"));
     }
     if let Some(codecs) = video.codecs.as_deref().filter(|c| !c.is_empty()) {
         out.push_str(&format!(",CODECS=\"{}\"", sanitize_hls_attr(codecs)));
@@ -1198,12 +1425,12 @@ mod tests {
     }
 
     #[test]
-    fn renders_master_playlist_with_audio_and_subtitles() {
+    fn renders_master_playlist_with_audio_subtitles_and_deduped_names() {
         let tracks = vec![
             SegmentTrackPlan {
                 kind: SegmentTrackKind::Video,
                 asset_index: 0,
-                playlist_index: Some(3),
+                playlist_index: Some(4),
                 media_type: "video/mp4".to_string(),
                 init_segment: None,
                 segments: vec![sample_segment("https://cdn.example/v1.m4s")],
@@ -1218,7 +1445,7 @@ mod tests {
             SegmentTrackPlan {
                 kind: SegmentTrackKind::Audio,
                 asset_index: 1,
-                playlist_index: Some(4),
+                playlist_index: Some(5),
                 media_type: "audio/mp4".to_string(),
                 init_segment: None,
                 segments: vec![sample_segment("https://cdn.example/a1.m4s")],
@@ -1233,7 +1460,7 @@ mod tests {
             SegmentTrackPlan {
                 kind: SegmentTrackKind::Subtitle,
                 asset_index: 2,
-                playlist_index: Some(5),
+                playlist_index: Some(6),
                 media_type: "text/vtt".to_string(),
                 init_segment: None,
                 segments: vec![sample_segment("https://cdn.example/s1.vtt")],
@@ -1245,22 +1472,40 @@ mod tests {
                 resolution: None,
                 codecs: None,
             },
+            SegmentTrackPlan {
+                kind: SegmentTrackKind::Subtitle,
+                asset_index: 3,
+                playlist_index: Some(7),
+                media_type: "text/vtt".to_string(),
+                init_segment: None,
+                segments: vec![sample_segment("https://cdn.example/s2.vtt")],
+                name: Some("English \"CC\"\n".to_string()),
+                language: Some("en".to_string()),
+                is_default: false,
+                autoselect: false,
+                bandwidth: None,
+                resolution: None,
+                codecs: None,
+            },
         ];
 
         let master = render_master_playlist(&tracks).unwrap();
         assert!(master.contains(
-            "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"Japanese\",LANGUAGE=\"ja\",DEFAULT=YES,AUTOSELECT=YES,URI=\"4?type=application%2Fvnd.apple.mpegurl\"\n"
+            "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"Japanese\",LANGUAGE=\"ja\",DEFAULT=YES,AUTOSELECT=YES,URI=\"5?type=application%2Fvnd.apple.mpegurl\"\n"
         ));
         assert!(master.contains(
-            "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English 'CC'\",LANGUAGE=\"en\",DEFAULT=NO,AUTOSELECT=YES,URI=\"5?type=application%2Fvnd.apple.mpegurl\"\n"
+            "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English 'CC'\",LANGUAGE=\"en\",DEFAULT=NO,AUTOSELECT=YES,URI=\"6?type=application%2Fvnd.apple.mpegurl\"\n"
         ));
         assert!(master.contains(
-            "#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1920x1080,CODECS=\"avc1.640028,mp4a.40.2\",AUDIO=\"audio\",SUBTITLES=\"subs\"\n3?type=application%2Fvnd.apple.mpegurl\n"
+            "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English 'CC' (2)\",LANGUAGE=\"en\",DEFAULT=NO,AUTOSELECT=NO,URI=\"7?type=application%2Fvnd.apple.mpegurl\"\n"
+        ));
+        assert!(master.contains(
+            "#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1920x1080,CODECS=\"avc1.640028,mp4a.40.2\",AUDIO=\"audio\",SUBTITLES=\"subs\"\n4?type=application%2Fvnd.apple.mpegurl\n"
         ));
     }
 
     #[test]
-    fn validates_segment_plan_rejecting_private_urls_and_index_collisions() {
+    fn validates_segment_plan_rejecting_private_urls_resolution_injection_and_collisions() {
         let valid_track = SegmentTrackPlan {
             kind: SegmentTrackKind::Video,
             asset_index: 0,
@@ -1273,7 +1518,7 @@ mod tests {
             is_default: true,
             autoselect: true,
             bandwidth: None,
-            resolution: None,
+            resolution: Some("1920x1080".to_string()),
             codecs: None,
         };
         assert_eq!(
@@ -1284,6 +1529,15 @@ mod tests {
             .unwrap(),
             1
         );
+
+        // Unquoted RESOLUTION attribute injection rejected
+        let mut injected_res = valid_track.clone();
+        injected_res.resolution = Some("1920x1080,AUDIO=evil".to_string());
+        assert!(validate_segment_plan(
+            &[injected_res],
+            &LocalManifestSpec::Hls { playlist_index: 1 }
+        )
+        .is_err());
 
         // Collision between asset_index 0 and playlist_index 0
         assert!(validate_segment_plan(
@@ -1309,11 +1563,15 @@ mod tests {
             &LocalManifestSpec::Hls { playlist_index: 1 }
         )
         .is_err());
+
+        // Byte-range status check strictly requires 206 Partial Content
+        assert!(check_segment_status(reqwest::StatusCode::OK, Some((0, 100))).is_err());
+        assert!(check_segment_status(reqwest::StatusCode::PARTIAL_CONTENT, Some((0, 100))).is_ok());
     }
 
     #[tokio::test]
     async fn downloads_encrypted_segments_with_retry_and_serves_byteranges_offline() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::AtomicUsize;
 
         // NIST SP 800-38A F.2.2 block 1 with IV tweaked so decrypted plaintext ends in 0x01 (valid PKCS#7).
         let aes_key: [u8; 16] = [
@@ -1345,7 +1603,6 @@ mod tests {
         let seg0_srv = seg0_bytes.clone();
 
         let server_thread = std::thread::spawn(move || {
-            // Serve init + key + seg0 (502 then 200) + seg1 = 5 requests
             for _ in 0..5 {
                 let Ok(Some(req)) = server.recv_timeout(Duration::from_secs(5)) else {
                     break;
@@ -1460,7 +1717,11 @@ mod tests {
         custom_headers.insert("Referer".to_string(), "https://source.example/".to_string());
 
         let mut part_files = Vec::new();
-        let client = reqwest::Client::new();
+        let mut committed_finals = Vec::new();
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
         run_segment_download(
             client.clone(),
             jobs.clone(),
@@ -1471,6 +1732,7 @@ mod tests {
             LocalManifestSpec::Hls { playlist_index: 1 },
             directory.clone(),
             &mut part_files,
+            &mut committed_finals,
             true,
         )
         .await
@@ -1482,7 +1744,6 @@ mod tests {
         assert!(final_status.state == DownloadState::Complete);
         assert_eq!(final_status.completed_segments, Some(3));
 
-        // Verify concatenated file + playlist + no .part leftovers
         let media_bytes = tokio::fs::read(directory.join("0")).await.unwrap();
         let mut expected_concat = Vec::new();
         expected_concat.extend_from_slice(&init_bytes);
@@ -1505,7 +1766,6 @@ mod tests {
             init_len + seg0_len
         )));
 
-        // Serve the downloaded files through the real offline Range proxy and verify 206 Partial Content!
         let proxy = crate::stream_proxy(root.clone()).unwrap();
         let proxy_base = format!("http://127.0.0.1:{}/t/{}", proxy.port, proxy.token);
         let pl_url = format!("{proxy_base}/offline/{file_id}/1?type=application%2Fvnd.apple.mpegurl");

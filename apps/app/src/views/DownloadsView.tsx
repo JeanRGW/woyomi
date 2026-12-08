@@ -25,14 +25,23 @@ const stateSortOrder: Record<DownloadState, number> = {
 }
 
 function downloadProgress(record: DownloadRecord): number {
-  const progress =
-    record.totalBytes !== undefined && record.totalBytes > 0
-      ? record.downloadedBytes / record.totalBytes
-      : record.assetCount > 0
-        ? record.completedAssets / record.assetCount
-        : record.state === 'complete'
-          ? 1
-          : 0
+  if (record.state === 'complete') return 1
+  if (record.totalBytes !== undefined && record.totalBytes > 0) {
+    const progress = record.downloadedBytes / record.totalBytes
+    return Number.isFinite(progress) ? Math.min(1, Math.max(0, progress)) : 0
+  }
+  // For 1–2 track streaming downloads (e.g. DASH SegmentBase) where assetCount is
+  // coarse, drive the bar smoothly from byte progress against estimatedTotalBytes.
+  if (
+    (record.kind === 'dash' || record.kind === 'hls')
+    && record.assetCount <= 2
+    && record.estimatedTotalBytes !== undefined
+    && record.estimatedTotalBytes > 0
+  ) {
+    const progress = record.downloadedBytes / record.estimatedTotalBytes
+    return Number.isFinite(progress) ? Math.min(0.98, Math.max(0, progress)) : 0
+  }
+  const progress = record.assetCount > 0 ? record.completedAssets / record.assetCount : 0
   return Number.isFinite(progress) ? Math.min(1, Math.max(0, progress)) : 0
 }
 
@@ -188,13 +197,17 @@ export function DownloadsView({ runtime }: { runtime: AppRuntime }) {
             const bytes = totalText ? `${downloadedText} / ${totalText}` : downloadedText
             const byteLabel = t('downloads.bytes', { bytes })
             const segmentedVideo = record.kind === 'hls' || record.kind === 'dash'
-            const assetLabel =
-              record.totalBytes === undefined && record.assetCount > 0 && record.state !== 'complete'
-                ? t(segmentedVideo ? 'downloads.progressSegments' : 'downloads.progressAssets', {
-                    completed: record.completedAssets,
-                    total: record.assetCount
-                  })
-                : undefined
+            const showAssetProgress =
+              record.totalBytes === undefined
+              && record.assetCount > 0
+              && record.state !== 'complete'
+              && (!segmentedVideo || record.state === 'downloading')
+            const assetLabel = showAssetProgress
+              ? t(segmentedVideo ? 'downloads.progressSegments' : 'downloads.progressAssets', {
+                  completed: record.completedAssets,
+                  total: record.assetCount
+                })
+              : undefined
 
             return (
               <div

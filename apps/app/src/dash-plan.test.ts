@@ -157,4 +157,47 @@ describe('dash-plan', () => {
       DownloadUnsupportedError
     )
   })
+
+  it('rejects multi-period, missing-BaseURL, and DRM-only-audio MPDs; handles non-zero SegmentTimeline t and MSE audio priority', async () => {
+    const multiPeriod = `<MPD type="static" mediaPresentationDuration="PT20S"><Period id="1"/><Period id="2"/></MPD>`
+    await expect(
+      probeDashStream({ url: 'https://cdn.example/mp.mpd', kind: 'dash' }, mockFetcher(multiPeriod))
+    ).rejects.toMatchObject({ reason: 'unsupported' })
+
+    // Representation without addressing/BaseURL must not download the MPD XML as video
+    const noBase = `<MPD type="static" mediaPresentationDuration="PT10S"><Period><AdaptationSet contentType="video" mimeType="video/mp4"><Representation id="v1" bandwidth="1000000" height="720"/></AdaptationSet></Period></MPD>`
+    await expect(
+      probeDashStream({ url: 'https://cdn.example/nobase.mpd', kind: 'dash' }, mockFetcher(noBase))
+    ).rejects.toMatchObject({ reason: 'unsupported' })
+
+    // Non-zero start t with r="-1" + audio codec priority (mp4a over ec-3) + bandwidth-only label
+    const offsetMpd = `<?xml version="1.0"?>
+<MPD type="static" mediaPresentationDuration="PT12S">
+  <Period>
+    <AdaptationSet contentType="video" mimeType="video/mp4">
+      <SegmentTemplate timescale="1000" initialization="init.mp4" media="v-$Time$.m4s">
+        <SegmentTimeline><S t="500000" d="4000" r="-1"/></SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="v1" bandwidth="2500000" codecs="avc1.640028"/>
+    </AdaptationSet>
+    <AdaptationSet contentType="audio" mimeType="audio/mp4">
+      <SegmentTemplate timescale="1000" duration="4000" startNumber="1" initialization="a-$RepresentationID$.mp4" media="a-$RepresentationID$-$Number$.m4s"/>
+      <Representation id="ac3" bandwidth="384000" codecs="ec-3"/>
+      <Representation id="aac" bandwidth="128000" codecs="mp4a.40.2"/>
+    </AdaptationSet>
+  </Period>
+</MPD>`
+    const stream: StreamSource = { url: 'https://cdn.example/off.mpd', kind: 'dash' }
+    const opts = await probeDashStream(stream, mockFetcher(offsetMpd))
+    expect(opts.map((o) => o.quality)).toEqual(['2.5 Mbps'])
+    const plan = await buildDashDownloadPlan(stream, '2.5 Mbps', mockFetcher(offsetMpd))
+    expect(plan.tracks[0]?.segments).toHaveLength(3)
+    expect(plan.tracks[0]?.segments.map((s) => s.url)).toEqual([
+      'https://cdn.example/v-500000.m4s',
+      'https://cdn.example/v-504000.m4s',
+      'https://cdn.example/v-508000.m4s'
+    ])
+    // Preferred mp4a.40.2 over higher-bitrate ec-3
+    expect(plan.tracks[1]?.initSegment?.url).toBe('https://cdn.example/a-aac.mp4')
+  })
 })

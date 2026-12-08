@@ -915,6 +915,9 @@ pub struct AppState {
     trusted_client: reqwest::Client,
     trusted_no_redirect_client: reqwest::Client,
     download_client: reqwest::Client,
+    /// Redirect-free client for segment/key downloads so custom headers are
+    /// stripped whenever a redirect crosses to an unrelated origin.
+    segment_client: reqwest::Client,
     jobs: Arc<Mutex<HashMap<DownloadKey, DownloadJob>>>,
     dom_renderer: Arc<DomRenderer>,
 }
@@ -2407,12 +2410,20 @@ pub fn run() {
                 .expect("failed to build trusted no-redirect http client"),
             download_client: reqwest::Client::builder()
                 .user_agent("woyomi/0.1 (+native)")
-                .dns_resolver(dns_resolver)
+                .dns_resolver(dns_resolver.clone())
                 .redirect(public_redirect_policy())
                 .connect_timeout(std::time::Duration::from_secs(15))
                 .read_timeout(std::time::Duration::from_secs(60))
                 .build()
                 .expect("failed to build download client"),
+            segment_client: reqwest::Client::builder()
+                .user_agent("woyomi/0.1 (+native)")
+                .dns_resolver(dns_resolver)
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .read_timeout(std::time::Duration::from_secs(60))
+                .build()
+                .expect("failed to build segment download client"),
             jobs: Arc::new(Mutex::new(HashMap::new())),
             dom_renderer: dom_renderer.clone(),
         })

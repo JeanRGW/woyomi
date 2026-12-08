@@ -40,8 +40,10 @@ interface DashRepresentationInfo {
   width?: number
   height?: number
   language?: string
+  role?: string
   label: string
   baseUrl: string
+  hasExplicitBaseUrl: boolean
   mode: AddressingMode
   hasDrm: boolean
   isMp4: boolean
@@ -105,11 +107,16 @@ export function parseIsoDuration(raw?: string | null): number {
   return (((years * 365 + months * 30 + days) * 24 + hours) * 60 + minutes) * 60 + seconds
 }
 
-function resolveBaseUrl(element: XmlElementLike, currentBase: string): string {
+function resolveBaseUrl(element: XmlElementLike, currentBase: string): { url: string; explicit: boolean } {
   const baseEl = firstChild(element, 'BaseURL')
   const text = baseEl?.textContent?.trim()
-  if (!text) return currentBase
-  return resolveHttpUrl(text, currentBase).href
+  if (!text) return { url: currentBase, explicit: false }
+  return { url: resolveHttpUrl(text, currentBase).href, explicit: true }
+}
+
+function readRoleValue(element: XmlElementLike): string | undefined {
+  const roleEl = firstChild(element, 'Role')
+  return roleEl?.getAttribute('value')?.trim().toLowerCase() || undefined
 }
 
 function hasContentProtection(element: XmlElementLike): boolean {
@@ -152,12 +159,15 @@ function parseDashManifest(xml: string, manifestUrl: string): {
   const mpdDuration = parseIsoDuration(mpd.getAttribute('mediaPresentationDuration'))
   const mpdBase = resolveBaseUrl(mpd, manifestUrl)
   const periods = directChildren(mpd, 'Period')
-  const period = periods[0]
-  if (!period) {
+  if (periods.length === 0) {
     throw new DownloadUnsupportedError('unsupported', 'DASH manifest contains no <Period>.')
   }
+  if (periods.length > 1) {
+    throw new DownloadUnsupportedError('unsupported', 'Multi-period DASH manifests are not supported.')
+  }
+  const period = periods[0]!
   const periodDuration = parseIsoDuration(period.getAttribute('duration')) || mpdDuration
-  const periodBase = resolveBaseUrl(period, mpdBase)
+  const periodBase = resolveBaseUrl(period, mpdBase.url)
   const periodTemplate = firstChild(period, 'SegmentTemplate')
   const periodList = firstChild(period, 'SegmentList')
   const periodBaseEl = firstChild(period, 'SegmentBase')
@@ -169,10 +179,11 @@ function parseDashManifest(xml: string, manifestUrl: string): {
   for (const setEl of directChildren(period, 'AdaptationSet')) {
     const setDrm = hasContentProtection(setEl)
     if (setDrm) hasAnyDrm = true
-    const setBase = resolveBaseUrl(setEl, periodBase)
+    const setBase = resolveBaseUrl(setEl, periodBase.url)
     const setMime = (setEl.getAttribute('mimeType') ?? '').toLowerCase()
     const setCodecs = setEl.getAttribute('codecs') ?? undefined
     const setLang = setEl.getAttribute('lang') ?? undefined
+    const setRole = readRoleValue(setEl)
     const setTemplate = firstChild(setEl, 'SegmentTemplate') ?? periodTemplate
     const setList = firstChild(setEl, 'SegmentList') ?? periodList
     const setSegBase = firstChild(setEl, 'SegmentBase') ?? periodBaseEl
@@ -184,7 +195,9 @@ function parseDashManifest(xml: string, manifestUrl: string): {
       const kind = detectTrackKind(setEl, repEl, mimeType)
       if (!kind) continue
 
-      const repBase = resolveBaseUrl(repEl, setBase)
+      const repBase = resolveBaseUrl(repEl, setBase.url)
+      const hasExplicitBaseUrl =
+        repBase.explicit || setBase.explicit || periodBase.explicit || mpdBase.explicit
       const repTemplate = firstChild(repEl, 'SegmentTemplate')
       const repList = firstChild(repEl, 'SegmentList')
       const repSegBase = firstChild(repEl, 'SegmentBase')
@@ -201,7 +214,7 @@ function parseDashManifest(xml: string, manifestUrl: string): {
       const id = repEl.getAttribute('id') ?? `${kind}-${bandwidth}`
       const effectiveMime = mimeType || (kind === 'video' ? 'video/mp4' : 'audio/mp4')
       const isWebm = effectiveMime.includes('webm')
-      const isMp4 = effectiveMime.includes('mp4') || (!isWebm && !effectiveMime)
+      const isMp4 = effectiveMime.includes('mp4')
 
       const info: DashRepresentationInfo = {
         id,
@@ -212,8 +225,10 @@ function parseDashManifest(xml: string, manifestUrl: string): {
         width,
         height,
         language: setLang,
+        role: readRoleValue(repEl) ?? setRole,
         label: formatQualityLabel(height, bandwidth, 'DASH'),
-        baseUrl: repBase,
+        baseUrl: repBase.url,
+        hasExplicitBaseUrl,
         mode,
         hasDrm: repDrm,
         isMp4,
@@ -234,25 +249,63 @@ function parseDashManifest(xml: string, manifestUrl: string): {
   return { durationSeconds: periodDuration, videoReps, audioReps, hasAnyDrm }
 }
 
-function isDownloadableRepresentation(rep: DashRepresentationInfo): boolean {
+function isUsableSegmentBase(rep: DashRepresentationInfo, manifestUrl: string): boolean {
+  if (!rep.hasExplicitBaseUrl || rep.baseUrl === manifestUrl) return false
+  try {
+    const pathname = new URL(rep.baseUrl).pathname
+    if (pathname.endsWith('/')) return false
+  } catch {
+    return false
+  }
+  const segBase = rep.segmentBaseEl ?? rep.parentSegmentBaseEl
+  const initEl = segBase ? firstChild(segBase, 'Initialization') : undefined
+  if (initEl?.getAttribute('sourceURL')) return false
+  return rep.isMp4 || rep.isWebm
+}
+
+function isDownloadableRepresentation(rep: DashRepresentationInfo, manifestUrl: string): boolean {
   if (rep.hasDrm) return false
-  if (rep.mode === 'base') return rep.isMp4 || rep.isWebm
+  if (rep.mode === 'base') return isUsableSegmentBase(rep, manifestUrl)
   return rep.isMp4
+}
+
+function audioCodecPriority(codecs?: string): number {
+  const c = (codecs ?? '').toLowerCase()
+  if (!c || c.includes('mp4a') || c.includes('aac') || c.includes('opus') || c.includes('vorbis') || c.includes('flac')) {
+    return 2
+  }
+  if (c.includes('ec-3') || c.includes('ac-3') || c.includes('dtsc')) return 0
+  return 1
+}
+
+function audioRolePriority(role?: string): number {
+  if (role === 'main') return 2
+  if (role === 'commentary' || role === 'description' || role === 'supplementary') return 0
+  return 1
 }
 
 function pickBestAudio(
   audioReps: DashRepresentationInfo[],
-  videoRep: DashRepresentationInfo
+  videoRep: DashRepresentationInfo,
+  manifestUrl: string
 ): DashRepresentationInfo | undefined {
+  if (audioReps.length > 0 && audioReps.every((r) => r.hasDrm)) {
+    throw new DownloadUnsupportedError('drm', 'DRM-protected DASH audio tracks cannot be downloaded.')
+  }
   const valid = audioReps.filter((rep) => {
     if (rep.hasDrm) return false
-    if (videoRep.mode === 'base') return rep.mode === 'base' && (rep.isMp4 || rep.isWebm)
+    if (videoRep.mode === 'base') return rep.mode === 'base' && isUsableSegmentBase(rep, manifestUrl)
     return rep.mode !== 'base' && rep.isMp4
   })
   if (valid.length === 0) return undefined
   const sameContainer = valid.filter((r) => r.isMp4 === videoRep.isMp4)
   const pool = sameContainer.length > 0 ? sameContainer : valid
-  return [...pool].sort((a, b) => b.bandwidth - a.bandwidth)[0]
+  return [...pool].sort(
+    (a, b) =>
+      audioRolePriority(b.role) - audioRolePriority(a.role)
+      || audioCodecPriority(b.codecs) - audioCodecPriority(a.codecs)
+      || b.bandwidth - a.bandwidth
+  )[0]
 }
 
 function expandDashTemplateString(
@@ -319,10 +372,17 @@ function buildSegmentedTrack(
     let totalDuration = 0
 
     if (timeline) {
-      let currentTime = 0
-      let segNumber = Number.isFinite(startNumber) ? startNumber : 1
+      const presentationTimeOffset = Number(templateAttr(rep, 'presentationTimeOffset') ?? 0) || 0
       const sElements = directChildren(timeline, 'S')
-      const periodEndTicks = rep.durationSeconds > 0 ? Math.round(rep.durationSeconds * timescale) : 0
+      const firstTAttr = sElements[0]?.getAttribute('t')
+      const firstStartTick =
+        firstTAttr !== null && firstTAttr !== undefined && Number.isFinite(Number(firstTAttr))
+          ? Number(firstTAttr)
+          : presentationTimeOffset
+      let currentTime = firstStartTick
+      let segNumber = Number.isFinite(startNumber) ? startNumber : 1
+      const periodEndTicks =
+        rep.durationSeconds > 0 ? firstStartTick + Math.round(rep.durationSeconds * timescale) : 0
 
       for (let i = 0; i < sElements.length; i += 1) {
         const sEl = sElements[i]
@@ -402,7 +462,19 @@ function buildSegmentedTrack(
   }
   const timescale = Number(listEl.getAttribute('timescale') ?? rep.parentListEl?.getAttribute('timescale') ?? 1) || 1
   const rawDuration = Number(listEl.getAttribute('duration') ?? rep.parentListEl?.getAttribute('duration') ?? 0)
-  const segDur = rawDuration > 0 ? rawDuration / timescale : 4
+  const defaultSegDur = rawDuration > 0 ? rawDuration / timescale : 4
+
+  const timelineEl = firstChild(listEl, 'SegmentTimeline') ?? (rep.parentListEl ? firstChild(rep.parentListEl, 'SegmentTimeline') : undefined)
+  const timelineDurations: number[] = []
+  if (timelineEl) {
+    for (const sEl of directChildren(timelineEl, 'S')) {
+      const d = Number(sEl.getAttribute('d') ?? 0)
+      if (!Number.isFinite(d) || d <= 0) continue
+      const r = Math.max(0, Number(sEl.getAttribute('r') ?? 0) || 0)
+      const count = Math.min(r + 1, 20_000)
+      for (let k = 0; k < count; k += 1) timelineDurations.push(d / timescale)
+    }
+  }
 
   const initEl = firstChild(listEl, 'Initialization')
   let initSegment: SegmentDownloadItem | undefined
@@ -421,10 +493,13 @@ function buildSegmentedTrack(
 
   const segments: SegmentDownloadItem[] = []
   let totalDuration = 0
-  for (const segEl of directChildren(listEl, 'SegmentURL')) {
+  const segElements = directChildren(listEl, 'SegmentURL')
+  for (let i = 0; i < segElements.length; i += 1) {
+    const segEl = segElements[i]!
     const media = segEl.getAttribute('media')
     const segUrl = media ? resolveHttpUrl(media, rep.baseUrl) : resolveHttpUrl(rep.baseUrl, rep.baseUrl)
     const range = parseByteRangeAttr(segEl.getAttribute('mediaRange'))
+    const segDur = timelineDurations[i] ?? defaultSegDur
     segments.push({
       url: segUrl.href,
       rangeStart: range?.start,
@@ -537,7 +612,9 @@ export async function probeDashStream(
 ): Promise<VideoDownloadOption[]> {
   const fetched = await fetchManifest(stream.url, stream.headers)
   const parsed = parseDashManifest(fetched.body, fetched.finalUrl)
-  const downloadable = deduplicateVideoReps(parsed.videoReps.filter(isDownloadableRepresentation))
+  const downloadable = deduplicateVideoReps(
+    parsed.videoReps.filter((rep) => isDownloadableRepresentation(rep, fetched.finalUrl))
+  )
   if (downloadable.length === 0) {
     if (parsed.hasAnyDrm) {
       throw new DownloadUnsupportedError('drm', 'DRM-protected DASH streams cannot be downloaded.')
@@ -546,7 +623,7 @@ export async function probeDashStream(
   }
 
   return downloadable.map((rep) => {
-    const audio = pickBestAudio(parsed.audioReps, rep)
+    const audio = pickBestAudio(parsed.audioReps, rep, fetched.finalUrl)
     const totalBandwidth = rep.bandwidth + (audio?.bandwidth ?? 0)
     const estimatedBytes =
       totalBandwidth > 0 && parsed.durationSeconds > 0
@@ -570,10 +647,12 @@ export async function buildDashDownloadPlan(
   fetchManifest: PlaylistFetcher
 ): Promise<SegmentDownloadPlan> {
   const fetched = await fetchManifest(stream.url, stream.headers)
-  const referenceUrl = new URL(fetched.finalUrl)
+  const referenceUrl = new URL(stream.url)
   const hasHeaders = !!stream.headers && Object.keys(stream.headers).length > 0
   const parsed = parseDashManifest(fetched.body, fetched.finalUrl)
-  const downloadable = deduplicateVideoReps(parsed.videoReps.filter(isDownloadableRepresentation))
+  const downloadable = deduplicateVideoReps(
+    parsed.videoReps.filter((rep) => isDownloadableRepresentation(rep, fetched.finalUrl))
+  )
 
   if (downloadable.length === 0) {
     if (parsed.hasAnyDrm) {
@@ -588,7 +667,7 @@ export async function buildDashDownloadPlan(
   if (!videoRep) {
     throw new Error(`DASH quality not found: ${selectedQuality}`)
   }
-  const audioRep = pickBestAudio(parsed.audioReps, videoRep)
+  const audioRep = pickBestAudio(parsed.audioReps, videoRep, fetched.finalUrl)
 
   if (videoRep.mode === 'base') {
     const videoUrl = resolveHttpUrl(videoRep.baseUrl, fetched.finalUrl)

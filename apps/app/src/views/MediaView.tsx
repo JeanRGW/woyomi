@@ -72,6 +72,7 @@ export function MediaView({ runtime, sourceId, mediaId }: { runtime: AppRuntime;
   const [coverOverride, setCoverOverride] = useState<string>()
   const [offlineSnapshot, setOfflineSnapshot] = useState(false)
   const loadSeqRef = useRef(0)
+  const prefSeqRef = useRef(0)
   const synopsisRef = useRef<HTMLDivElement>(null)
 
   const load = useCallback(async () => {
@@ -85,6 +86,8 @@ export function MediaView({ runtime, sourceId, mediaId }: { runtime: AppRuntime;
     setOfflineSnapshot(false)
     setBusyEpisodeId(null)
     setQualityEpisode(undefined)
+    setQualityPrefModalOpen(false)
+    setConfirmDeleteEpisode(undefined)
     try {
       const [m, eps] = await Promise.all([runtime.engine.getMedia(sourceId, mediaId), runtime.engine.getEpisodes(sourceId, mediaId)])
       if (!alive()) return
@@ -162,13 +165,17 @@ export function MediaView({ runtime, sourceId, mediaId }: { runtime: AppRuntime;
 
   const refreshSavedQualityPref = useCallback(async () => {
     if (!runtime.downloads) return
+    const seq = ++prefSeqRef.current
     const pref = await loadEffectiveQualityPref(runtime.engine.prefs, `${sourceId}/${mediaId}`, sourceId)
-    setSavedQualityPref(pref)
+    if (prefSeqRef.current === seq) setSavedQualityPref(pref)
   }, [runtime.downloads, runtime.engine.prefs, sourceId, mediaId])
 
   useEffect(() => {
     setSavedQualityPref(undefined)
     void refreshSavedQualityPref()
+    return () => {
+      prefSeqRef.current += 1
+    }
   }, [refreshSavedQualityPref])
 
   const downloadsByEpisode = useMemo(() => new Map(downloads.map((record) => [record.id, record])), [downloads])
@@ -749,12 +756,13 @@ export function MediaView({ runtime, sourceId, mediaId }: { runtime: AppRuntime;
                 )}
                 {activeOptions.map((option) => {
                   const isHighlighted =
-                    activeOptions.length <= 1
-                    || (qualityPromptReason === 'higherAvailable' && option.quality === qualityHintValue)
+                    qualityPromptReason === 'higherAvailable' && option.quality === qualityHintValue
+                  const isSoleOption = activeOptions.length <= 1
                   return (
                     <Btn
                       key={option.id}
-                      variant={isHighlighted && activeOptions.length <= 1 ? 'primary' : 'soft'}
+                      variant={isSoleOption ? 'primary' : isHighlighted ? 'outline' : 'soft'}
+                      className={isHighlighted && !isSoleOption ? 'border-accent text-accent' : undefined}
                       onClick={() => void chooseQuality(option)}
                     >
                       {option.estimatedBytes

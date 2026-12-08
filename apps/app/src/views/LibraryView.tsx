@@ -66,7 +66,7 @@ export function LibraryView({
   const seqRef = useRef(0)
 
   useEffect(() => {
-    if (initialFilter === 'downloaded') setFilter('downloaded')
+    setFilter(initialFilter === 'downloaded' ? 'downloaded' : 'all')
   }, [initialFilter])
 
   const refresh = useCallback(async () => {
@@ -89,14 +89,18 @@ export function LibraryView({
   }, [runtime])
 
   useEffect(() => {
+    let cancelled = false
     void refresh()
     const unsubscribe = runtime.downloads?.subscribe(() => {
       void runtime.downloads
         ?.list()
-        .then((list) => setDownloads(list))
+        .then((list) => {
+          if (!cancelled) setDownloads(list)
+        })
         .catch(() => undefined)
     })
     return () => {
+      cancelled = true
       seqRef.current += 1
       unsubscribe?.()
     }

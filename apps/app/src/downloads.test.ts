@@ -422,6 +422,20 @@ describe('DownloadManager', () => {
     expect(await manager.localVideo(completed.id)).toBeDefined()
   })
 
+  it('fails explicitly instead of falling back to the wrong audio track when requested audio disappears', async () => {
+    const video = { ...media, type: 'anime' as const }
+    const { store } = memoryStore()
+    const { engine } = engineMock(undefined, [
+      { kind: 'mp4', quality: '720p', audio: 'Legendado', url: 'https://remote.test/sub.mp4' }
+    ])
+    const invoke = unexpectedInvoke()
+    const manager = new DownloadManager(engine, store, invoke)
+
+    await manager.enqueueVideo(video, episode, '720p', { kind: 'mp4', audio: 'Dublado' })
+    expect((await waitForState(store, episode.id, 'failed')).error).toBe('Audio track not found: Dublado')
+    expect(invoke).not.toHaveBeenCalled()
+  })
+
   it('surfaces drm unsupportedReason when all streams are DRM-protected', async () => {
     const video = { ...media, type: 'anime' as const }
     const { store } = memoryStore()

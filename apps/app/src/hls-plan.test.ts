@@ -183,4 +183,60 @@ describe('hls-plan', () => {
       }
     }
   })
+
+  it('labels bandwidth-only variants distinctly, checks direct-playlist quality, and preserves muxed default audio', async () => {
+    const bwMaster = [
+      '#EXTM3U',
+      '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Default Muxed",DEFAULT=YES',
+      '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Commentary",DEFAULT=NO,URI="commentary.m3u8"',
+      '#EXT-X-STREAM-INF:BANDWIDTH=3000000,AUDIO="a"',
+      'high.m3u8',
+      '#EXT-X-STREAM-INF:BANDWIDTH=800000,AUDIO="a"',
+      'low.m3u8'
+    ].join('\n')
+    const highMedia = ['#EXTM3U', '#EXTINF:4.0,', 's0.ts', '#EXT-X-ENDLIST'].join('\n')
+    const stream: StreamSource = { url: 'https://cdn.example.com/m.m3u8', kind: 'hls' }
+    const fetcher = mockFetcher({
+      [stream.url]: { body: bwMaster },
+      'https://cdn.example.com/high.m3u8': { body: highMedia }
+    })
+
+    const options = await probeHlsStream(stream, fetcher)
+    expect(options.map((o) => o.quality)).toEqual(['3 Mbps', '800 kbps'])
+
+    // Muxed DEFAULT=YES audio (no URI) must NOT be overridden by non-default commentary track
+    const plan = await buildHlsDownloadPlan(stream, '3 Mbps', fetcher)
+    expect(plan.tracks).toHaveLength(1)
+
+    // Direct media playlist rejects mismatched selectedQuality
+    const directStream: StreamSource = { url: 'https://cdn.example.com/high.m3u8', kind: 'hls', quality: '720p' }
+    await expect(buildHlsDownloadPlan(directStream, '1080p', fetcher)).rejects.toThrow('HLS quality not found: 1080p')
+
+    // Master EXT-X-SESSION-KEY DRM is rejected during probe
+    const sessionKeyMaster = [
+      '#EXTM3U',
+      '#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,URI="skd://fairplay"',
+      '#EXT-X-STREAM-INF:BANDWIDTH=1000000',
+      'v.m3u8'
+    ].join('\n')
+    await expect(
+      probeHlsStream({ url: 'https://cdn.example.com/drm.m3u8', kind: 'hls' }, mockFetcher({ 'https://cdn.example.com/drm.m3u8': { body: sessionKeyMaster } }))
+    ).rejects.toMatchObject({ reason: 'drm' })
+
+    // Multiple distinct EXT-X-MAP tags are rejected rather than silently dropped
+    const multiMap = [
+      '#EXTM3U',
+      '#EXT-X-MAP:URI="init1.mp4"',
+      '#EXTINF:4.0,',
+      's1.m4s',
+      '#EXT-X-DISCONTINUITY',
+      '#EXT-X-MAP:URI="init2.mp4"',
+      '#EXTINF:4.0,',
+      's2.m4s',
+      '#EXT-X-ENDLIST'
+    ].join('\n')
+    expect(() =>
+      parseHlsMediaPlaylist(multiMap, 'https://cdn.example.com/p.m3u8', new URL('https://cdn.example.com/p.m3u8'), false)
+    ).toThrow(DownloadUnsupportedError)
+  })
 })

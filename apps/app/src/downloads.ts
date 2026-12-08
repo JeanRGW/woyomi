@@ -336,6 +336,9 @@ export class DownloadManager {
     if (!record || record.state !== 'failed') return record
 
     this.pendingPages.delete(record.fileId)
+    if (isVideoDownloadKind(record.kind)) {
+      await this.invoke('remove_download_files', { args: { fileId: record.fileId } }).catch(() => undefined)
+    }
     const resetVideo = isVideoDownloadKind(record.kind) ? { downloadedBytes: 0, completedAssets: 0 } : {}
     const saved = await this.save({
       ...record,
@@ -462,7 +465,6 @@ export class DownloadManager {
       else if (isVideo) await this.processVideo(record)
       else throw new Error('text downloads cannot be queued')
     } catch (error) {
-      if (this.isRemoved(record)) return
       const active = this.active?.fileId === record.fileId ? this.active : undefined
       if (active) {
         try {
@@ -472,6 +474,12 @@ export class DownloadManager {
         }
         await active.started.catch(() => undefined)
         await this.waitUntilStopped(active)
+      }
+      if (this.isRemoved(record)) {
+        if (active) {
+          await this.invoke('remove_download_files', { args: { fileId: record.fileId } }).catch(() => undefined)
+        }
+        return
       }
       const latest = await this.store.get(record.id)
       if (!latest || latest.fileId !== record.fileId) return
@@ -524,8 +532,10 @@ export class DownloadManager {
 
   private async processVideo(record: DownloadRecord): Promise<void> {
     const streams = await this.engine.getStreams(record.media.sourceId, record.media, record.episode)
-    const audioMatched = record.audio ? streams.filter((item) => item.audio === record.audio) : streams
-    const candidates = audioMatched.length > 0 ? audioMatched : streams
+    const candidates = record.audio ? streams.filter((item) => item.audio === record.audio) : streams
+    if (record.audio && candidates.length === 0) {
+      throw new Error(`Audio track not found: ${record.audio}`)
+    }
 
     if (record.kind === 'mp4') {
       const quality = record.quality ?? 'MP4'
@@ -619,6 +629,7 @@ export class DownloadManager {
       totalBytes: undefined,
       estimatedTotalBytes: plan.estimatedBytes
     })
+    if (this.isRemoved(record)) throw new Error('download removed')
 
     const started = this.invoke('start_download_segments', {
       args: {
@@ -689,11 +700,13 @@ export class DownloadManager {
         continue
       }
 
-      const contentTypes = [...record.contentTypes]
       const manifestMime =
         status.contentType
         ?? (plan.localKind === 'dash' ? 'application/dash+xml' : 'application/vnd.apple.mpegurl')
-      contentTypes[plan.playlistIndex] = manifestMime
+      const contentTypes = Array.from({ length: Math.max(record.contentTypes.length, plan.playlistIndex + 1) }, (_, idx) => {
+        if (idx === plan.playlistIndex) return manifestMime
+        return record.contentTypes[idx] ?? ''
+      })
       record = await this.save({
         ...record,
         state: 'complete',
