@@ -9,6 +9,15 @@ import { Btn, Page, SectionHeading, SelectInput, TextInput, Toggle } from '../co
 import { Icon } from '../icons'
 import { scrapeRequest } from '../scrape'
 import { pullSync, pushSync, syncConfigured, type SyncConfig } from '../sync'
+import {
+  isHighestQualityToken,
+  loadDefaultAudioMode,
+  loadDefaultQualityOrder,
+  QUALITY_PRESETS,
+  saveDefaultAudioMode,
+  saveDefaultQualityOrder,
+  type AudioPreferenceMode
+} from '../download-quality'
 
 export function SettingsView({ runtime }: { runtime: AppRuntime }) {
   const { t, locale, setLocale } = useI18n()
@@ -24,8 +33,13 @@ export function SettingsView({ runtime }: { runtime: AppRuntime }) {
   const [syncStatus, setSyncStatus] = useState<'idle' | 'running' | 'ok' | 'failed'>('idle')
   const [syncError, setSyncError] = useState('')
   const [syncSaved, setSyncSaved] = useState(false)
+  const [qualityOrder, setQualityOrder] = useState<string[]>([])
+  const [defaultAudioMode, setDefaultAudioModeState] = useState<AudioPreferenceMode>('any')
+  const [customQualityInput, setCustomQualityInput] = useState('')
+  const [qualitySaved, setQualitySaved] = useState(false)
   const proxySavedTimerRef = useRef<number>()
   const syncSavedTimerRef = useRef<number>()
+  const qualitySavedTimerRef = useRef<number>()
 
   const refresh = useCallback(() => setPlugins(runtime.registry.list()), [runtime])
   useEffect(() => {
@@ -51,10 +65,23 @@ export function SettingsView({ runtime }: { runtime: AppRuntime }) {
         if (!cancelled) setAutoSyncEnabledState(enabled)
       })
       .catch(() => undefined)
+    if (runtime.downloads) {
+      loadDefaultQualityOrder(runtime.engine.prefs)
+        .then((order) => {
+          if (!cancelled) setQualityOrder(order)
+        })
+        .catch(() => undefined)
+      loadDefaultAudioMode(runtime.engine.prefs)
+        .then((mode) => {
+          if (!cancelled) setDefaultAudioModeState(mode)
+        })
+        .catch(() => undefined)
+    }
     return () => {
       cancelled = true
       window.clearTimeout(proxySavedTimerRef.current)
       window.clearTimeout(syncSavedTimerRef.current)
+      window.clearTimeout(qualitySavedTimerRef.current)
     }
   }, [refresh, runtime])
 
@@ -137,6 +164,37 @@ export function SettingsView({ runtime }: { runtime: AppRuntime }) {
     }
   }
 
+  async function updateDefaultQualityOrder(next: string[]) {
+    try {
+      setQualityOrder(next)
+      await saveDefaultQualityOrder(runtime.engine.prefs, next)
+      setQualitySaved(true)
+      window.clearTimeout(qualitySavedTimerRef.current)
+      qualitySavedTimerRef.current = window.setTimeout(() => setQualitySaved(false), 1800)
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : String(e), { tone: 'error' })
+    }
+  }
+
+  async function updateDefaultAudioMode(mode: AudioPreferenceMode) {
+    try {
+      setDefaultAudioModeState(mode)
+      await saveDefaultAudioMode(runtime.engine.prefs, mode)
+      setQualitySaved(true)
+      window.clearTimeout(qualitySavedTimerRef.current)
+      qualitySavedTimerRef.current = window.setTimeout(() => setQualitySaved(false), 1800)
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : String(e), { tone: 'error' })
+    }
+  }
+
+  function addQualityToOrder(raw: string) {
+    const trimmed = raw.trim()
+    if (!trimmed) return
+    if (qualityOrder.some((item) => item.toLowerCase() === trimmed.toLowerCase())) return
+    void updateDefaultQualityOrder([...qualityOrder, trimmed])
+  }
+
   const prefsCount = plugins.filter((p) => (p.registration.manifest.prefs?.length ?? 0) > 0).length
 
   return (
@@ -163,6 +221,144 @@ export function SettingsView({ runtime }: { runtime: AppRuntime }) {
           ))}
         </SelectInput>
       </div>
+
+      {runtime.downloads && (
+        <>
+          <SectionHeading title={t('downloads.title')} />
+          <div className="mb-4 rounded-2xl border border-line-soft bg-surface p-4">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-sm font-bold">{t('downloads.defaultQualityOrderTitle')}</div>
+              {qualitySaved && <span className="text-xs font-semibold text-ok">{t('common.saved')}</span>}
+            </div>
+            <p className="mt-1 text-xs text-muted">{t('downloads.defaultQualityOrderHint')}</p>
+
+            <div className="mt-3">
+              <div className="mb-1.5 text-xs font-semibold text-muted">{t('downloads.preferredAudioLabel')}</div>
+              <div className="flex gap-1.5">
+                {(['any', 'sub', 'dub'] as AudioPreferenceMode[]).map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    aria-pressed={defaultAudioMode === mode}
+                    onClick={() => void updateDefaultAudioMode(mode)}
+                    className={`min-h-8 flex-1 cursor-pointer rounded-lg px-2.5 text-xs font-semibold transition-colors ${
+                      defaultAudioMode === mode ? 'bg-accent text-white' : 'bg-surface-2 text-muted hover:text-fg'
+                    }`}
+                  >
+                    {mode === 'any'
+                      ? t('downloads.audioAny')
+                      : mode === 'sub'
+                        ? t('downloads.alwaysSub')
+                        : t('downloads.alwaysDub')}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {qualityOrder.length > 0 && (
+              <div className="mt-3 flex flex-col gap-1.5">
+                {qualityOrder.map((quality, index) => (
+                  <div
+                    key={quality}
+                    className="flex items-center gap-2 rounded-xl border border-line-soft bg-surface-2/60 px-3 py-2"
+                  >
+                    <span className="w-5 text-xs font-bold text-faint">{index + 1}.</span>
+                    <span className="min-w-0 flex-1 truncate text-sm font-semibold">
+                      {isHighestQualityToken(quality) ? t('downloads.highestAvailable') : quality}
+                    </span>
+                    <Btn
+                      variant="soft"
+                      className="size-9 shrink-0 px-0"
+                      disabled={index === 0}
+                      onClick={() => {
+                        const next = [...qualityOrder]
+                        const prev = next[index - 1]
+                        if (prev === undefined) return
+                        next[index - 1] = quality
+                        next[index] = prev
+                        void updateDefaultQualityOrder(next)
+                      }}
+                      aria-label={t('downloads.moveUp')}
+                      title={t('downloads.moveUp')}
+                    >
+                      <Icon name="chevronLeft" size={16} className="rotate-90" />
+                    </Btn>
+                    <Btn
+                      variant="soft"
+                      className="size-9 shrink-0 px-0"
+                      disabled={index === qualityOrder.length - 1}
+                      onClick={() => {
+                        const next = [...qualityOrder]
+                        const following = next[index + 1]
+                        if (following === undefined) return
+                        next[index + 1] = quality
+                        next[index] = following
+                        void updateDefaultQualityOrder(next)
+                      }}
+                      aria-label={t('downloads.moveDown')}
+                      title={t('downloads.moveDown')}
+                    >
+                      <Icon name="chevronRight" size={16} className="rotate-90" />
+                    </Btn>
+                    <Btn
+                      variant="ghost"
+                      className="size-9 shrink-0 px-0 text-muted hover:text-danger"
+                      onClick={() => void updateDefaultQualityOrder(qualityOrder.filter((q) => q !== quality))}
+                      aria-label={t('downloads.removeQuality')}
+                      title={t('downloads.removeQuality')}
+                    >
+                      <Icon name="x" size={16} />
+                    </Btn>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="mt-3 flex flex-wrap gap-1.5">
+              {QUALITY_PRESETS.filter(
+                (preset) => !qualityOrder.some((item) => item.toLowerCase() === preset.toLowerCase())
+              ).map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => addQualityToOrder(preset)}
+                  className="inline-flex min-h-8 cursor-pointer items-center gap-1 rounded-lg bg-surface-2 px-2.5 text-xs font-semibold text-muted transition-colors hover:bg-surface-3 hover:text-fg"
+                >
+                  <Icon name="plus" size={12} />
+                  {isHighestQualityToken(preset) ? t('downloads.highestAvailable') : preset}
+                </button>
+              ))}
+            </div>
+
+            <div className="mt-3 flex gap-2">
+              <TextInput
+                value={customQualityInput}
+                onChange={(e) => setCustomQualityInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    addQualityToOrder(customQualityInput)
+                    setCustomQualityInput('')
+                  }
+                }}
+                placeholder={t('downloads.customQualityPlaceholder')}
+                aria-label={t('downloads.customQualityPlaceholder')}
+                className="min-h-9 flex-1 text-base md:text-sm"
+              />
+              <Btn
+                variant="soft"
+                className="min-h-9 px-3 text-xs"
+                onClick={() => {
+                  addQualityToOrder(customQualityInput)
+                  setCustomQualityInput('')
+                }}
+              >
+                {t('downloads.addQuality')}
+              </Btn>
+            </div>
+          </div>
+        </>
+      )}
 
       <SectionHeading title={t('settings.plugins')} />
       {plugins.length === 0 ? (

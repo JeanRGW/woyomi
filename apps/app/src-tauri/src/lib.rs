@@ -1,3 +1,6 @@
+mod aes128;
+mod segments;
+
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -223,6 +226,8 @@ pub struct FetchResult {
     pub status: u16,
     pub headers: HashMap<String, String>,
     pub body: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 /// Duplicate response headers (most importantly `set-cookie`) are joined with
@@ -296,6 +301,7 @@ async fn fetch_url(
         // contract: the web app classifies network failures by them
         // (apps/app/src/scrape.ts `isNetworkError`). Keep them on rename.
         .map_err(|e| format!("fetch failed: {e}"))?;
+    let final_url = resp.url().to_string();
     let status = resp.status().as_u16();
     let mut headers = HashMap::new();
     for (k, v) in resp.headers() {
@@ -319,6 +325,7 @@ async fn fetch_url(
         status,
         headers,
         body,
+        url: Some(final_url),
     })
 }
 
@@ -571,6 +578,7 @@ async fn render_dom(
         status: 200,
         headers: HashMap::new(),
         body,
+        url: None,
     })
 }
 
@@ -682,6 +690,7 @@ async fn render_dom(
         status: 200,
         headers: HashMap::new(),
         body,
+        url: None,
     })
 }
 
@@ -876,6 +885,10 @@ struct DownloadAssetStatus {
     content_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    completed_segments: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    total_segments: Option<u32>,
 }
 
 #[derive(Clone, Copy, PartialEq, Serialize)]
@@ -902,6 +915,9 @@ pub struct AppState {
     trusted_client: reqwest::Client,
     trusted_no_redirect_client: reqwest::Client,
     download_client: reqwest::Client,
+    /// Redirect-free client for segment/key downloads so custom headers are
+    /// stripped whenever a redirect crosses to an unrelated origin.
+    segment_client: reqwest::Client,
     jobs: Arc<Mutex<HashMap<DownloadKey, DownloadJob>>>,
     dom_renderer: Arc<DomRenderer>,
 }
@@ -1101,6 +1117,8 @@ async fn start_download_asset(
                 total_bytes: None,
                 content_type: None,
                 error: None,
+                completed_segments: None,
+                total_segments: None,
             },
             cancel,
         },
@@ -1243,6 +1261,16 @@ async fn download_asset(
         job.status.state = DownloadState::Complete;
     }
     Ok(())
+}
+
+#[tauri::command]
+async fn start_download_segments(
+    webview: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    args: segments::StartDownloadSegmentsArgs,
+) -> Result<(), String> {
+    segments::start_download_segments_impl(webview, app, state, args).await
 }
 
 #[tauri::command]
@@ -2382,12 +2410,20 @@ pub fn run() {
                 .expect("failed to build trusted no-redirect http client"),
             download_client: reqwest::Client::builder()
                 .user_agent("woyomi/0.1 (+native)")
-                .dns_resolver(dns_resolver)
+                .dns_resolver(dns_resolver.clone())
                 .redirect(public_redirect_policy())
                 .connect_timeout(std::time::Duration::from_secs(15))
                 .read_timeout(std::time::Duration::from_secs(60))
                 .build()
                 .expect("failed to build download client"),
+            segment_client: reqwest::Client::builder()
+                .user_agent("woyomi/0.1 (+native)")
+                .dns_resolver(dns_resolver)
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .read_timeout(std::time::Duration::from_secs(60))
+                .build()
+                .expect("failed to build segment download client"),
             jobs: Arc::new(Mutex::new(HashMap::new())),
             dom_renderer: dom_renderer.clone(),
         })
@@ -2395,6 +2431,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             fetch_url,
             start_download_asset,
+            start_download_segments,
             download_asset_status,
             cancel_download_asset,
             remove_download_files,

@@ -50,10 +50,14 @@ export function Btn({
   className = '',
   ...props
 }: ButtonHTMLAttributes<HTMLButtonElement> & { variant?: BtnVariant }) {
+  const hasCustomPadding = /\b(?:p|px|pl|pr)-/.test(className)
+  const hasCustomHeight = /\b(?:min-h-|h-|size-)/.test(className)
   return (
     <button
       type={type}
-      className={`inline-flex min-h-10 cursor-pointer items-center justify-center gap-2 rounded-xl px-4 text-sm font-semibold transition-all active:scale-[0.97] disabled:cursor-default disabled:opacity-40 disabled:active:scale-100 ${btnVariants[variant]} ${className}`}
+      className={`inline-flex cursor-pointer items-center justify-center gap-2 rounded-xl text-sm font-semibold transition-all active:scale-[0.97] disabled:cursor-default disabled:opacity-40 disabled:active:scale-100 ${
+        hasCustomHeight ? '' : 'min-h-10'
+      } ${hasCustomPadding ? '' : 'px-4'} ${btnVariants[variant]} ${className}`}
       {...props}
     />
   )
@@ -415,7 +419,17 @@ export function CoverArt({ media, coverUrl, className = '' }: { media: Media; co
   )
 }
 
-export function MediaCard({ media, className = '' }: { media: Media; className?: string }) {
+export function MediaCard({
+  media,
+  className = '',
+  badge,
+  subtitleExtra
+}: {
+  media: Media
+  className?: string
+  badge?: string
+  subtitleExtra?: string
+}) {
   const t = useT()
   const slash = media.id.indexOf('/')
   const srcId = slash === -1 ? '' : media.id.slice(0, slash)
@@ -434,13 +448,22 @@ export function MediaCard({ media, className = '' }: { media: Media; className?:
         }
       }}
     >
-      <div className="overflow-hidden rounded-xl ring-1 ring-white/5 transition-all duration-200 group-hover:ring-2 group-hover:ring-accent/70">
+      <div className="relative overflow-hidden rounded-xl ring-1 ring-white/5 transition-all duration-200 group-hover:ring-2 group-hover:ring-accent/70">
         <CoverArt media={media} className="transition-transform duration-200 group-hover:scale-[1.04]" />
+        {badge && (
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute right-1.5 top-1.5 inline-flex items-center gap-1 rounded-md bg-black/75 px-1.5 py-0.5 text-[10px] font-bold text-white shadow-sm backdrop-blur-sm"
+          >
+            <Icon name="download" size={10} />
+            {badge}
+          </span>
+        )}
       </div>
       <div className="mt-2 line-clamp-2 text-[13px] font-semibold leading-snug">{media.title}</div>
       <div className="mt-0.5 text-[11px] font-medium capitalize text-muted">
         {t(mediaTypeLabelKey(media.type))}
-        {media.status ? ` · ${t(mediaStatusLabelKey(media.status))}` : ''}
+        {subtitleExtra ? ` · ${subtitleExtra}` : media.status ? ` · ${t(mediaStatusLabelKey(media.status))}` : ''}
       </div>
     </div>
   )
@@ -508,6 +531,7 @@ export function EpisodeRow({
   onToggleSeen,
   downloadState,
   onDownload,
+  onRemoveDownload,
   busy
 }: {
   label: string
@@ -516,6 +540,7 @@ export function EpisodeRow({
   onToggleSeen: () => void
   downloadState?: DownloadState
   onDownload?: () => void
+  onRemoveDownload?: () => void
   busy?: boolean
 }) {
   const t = useT()
@@ -587,6 +612,17 @@ export function EpisodeRow({
             ) : (
               <Icon name="download" size={17} />
             )}
+          </button>
+        )}
+        {isComplete && onRemoveDownload && (
+          <button
+            type="button"
+            onClick={onRemoveDownload}
+            title={t('downloads.deleteFiles')}
+            aria-label={t('downloads.deleteFiles')}
+            className="touch-target grid size-9 cursor-pointer place-items-center rounded-lg text-faint transition-colors hover:bg-surface-2 hover:text-danger"
+          >
+            <Icon name="trash" size={15} />
           </button>
         )}
         <button

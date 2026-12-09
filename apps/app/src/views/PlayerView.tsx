@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import type { Episode, Media, StreamSource } from '@woyomi/core'
+import type { Episode, Media, StreamKind, StreamSource } from '@woyomi/core'
+import { isVideoDownloadKind } from '../downloads'
 import { navigate } from '../App'
 import { goBackOrLibrary, recordOpen } from '../hooks'
 import { useT } from '../i18n'
@@ -15,6 +16,7 @@ interface PlayerSessionData {
   episodes: Episode[]
   streams: StreamSource[]
   localUrl?: string
+  localKind?: StreamKind
   downloadedEpisodeIds: Set<string>
 }
 
@@ -63,7 +65,7 @@ function PlayerSession({ runtime, sourceId, mediaId, episodeId }: { runtime: App
         if (local) {
           const cached = await runtime.mediaCache.get(fullMediaId).catch(() => undefined)
           const completeDownloads = await runtime.downloads?.listCompleteForMedia(local.record.media.id).catch(() => [])
-          const videoDownloads = (completeDownloads ?? []).filter((record) => record.kind === 'mp4')
+          const videoDownloads = (completeDownloads ?? []).filter((record) => isVideoDownloadKind(record.kind))
           const episodes = mergeOfflineEpisodes(cached?.episodes ?? [local.record.episode], videoDownloads.map((record) => record.episode))
           const downloadedEpisodeIds = new Set(
             videoDownloads.map((record) => record.episode.id)
@@ -76,6 +78,7 @@ function PlayerSession({ runtime, sourceId, mediaId, episodeId }: { runtime: App
             episodes,
             streams: [],
             localUrl: local.url,
+            localKind: local.kind,
             downloadedEpisodeIds
           })
           try {
@@ -114,7 +117,7 @@ function PlayerSession({ runtime, sourceId, mediaId, episodeId }: { runtime: App
 
         const completeDownloads = (await runtime.downloads?.listCompleteForMedia(media.id).catch(() => [])) ?? []
         const downloadedEpisodeIds = new Set(
-          completeDownloads.filter((record) => record.kind === 'mp4').map((record) => record.episode.id)
+          completeDownloads.filter((record) => isVideoDownloadKind(record.kind)).map((record) => record.episode.id)
         )
 
         let streams: StreamSource[] = []
@@ -195,6 +198,7 @@ function PlayerSession({ runtime, sourceId, mediaId, episodeId }: { runtime: App
       episodes={session.episodes}
       streams={session.streams}
       localUrl={session.localUrl}
+      localKind={session.localKind}
       downloadedEpisodeIds={session.downloadedEpisodeIds}
       previousEpisode={previousEpisode}
       nextEpisode={nextEpisode}

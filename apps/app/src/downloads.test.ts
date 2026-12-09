@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import type { ChapterContent, Engine, Episode, Media, StreamSource } from '@woyomi/core'
 import { describe, expect, it, vi } from 'vitest'
 import { DownloadManager, type DownloadRecord, type DownloadState, type DownloadStore } from './downloads'
@@ -246,15 +247,226 @@ describe('DownloadManager', () => {
     expect(native.headerCalls).toEqual([refs, refs])
   })
 
-  it('rejects an exact MP4 quality when only HLS is available', async () => {
+  it('probes, downloads, and serves HLS episodes via start_download_segments without storing remote URLs', async () => {
+    const video = { ...media, type: 'anime' as const }
+    const masterUrl = 'https://remote.test/ep1/master.m3u8'
+    const masterBody = [
+      '#EXTM3U',
+      '#EXT-X-STREAM-INF:BANDWIDTH=1800000,RESOLUTION=1280x720',
+      '720p.m3u8'
+    ].join('\n')
+    const mediaBody = ['#EXTM3U', '#EXTINF:4.0,', 'seg0.ts', '#EXTINF:4.0,', 'seg1.ts', '#EXT-X-ENDLIST'].join('\n')
+
+    const { store } = memoryStore()
+    const { engine } = engineMock(undefined, [
+      { kind: 'hls', url: masterUrl, headers: { Referer: 'https://remote.test/' } }
+    ])
+    const segmentStarts: Array<Record<string, unknown>> = []
+    let polls = 0
+    const invoke = vi.fn(async (command: string, input?: { args: Record<string, unknown> }): Promise<unknown> => {
+      if (command === 'stream_proxy_base') return 'http://native'
+      if (command === 'fetch_url') {
+        const url = String(input?.args.url)
+        if (url === masterUrl) return { status: 200, headers: {}, body: masterBody, url: masterUrl }
+        if (url === 'https://remote.test/ep1/720p.m3u8') return { status: 200, headers: {}, body: mediaBody, url }
+        throw new Error(`unexpected fetch_url: ${url}`)
+      }
+      if (command === 'start_download_segments') {
+        segmentStarts.push(input?.args ?? {})
+        return undefined
+      }
+      if (command === 'download_asset_status') {
+        polls += 1
+        if (polls === 1) {
+          return {
+            state: 'downloading',
+            downloadedBytes: 512,
+            completedSegments: 1,
+            totalSegments: 2
+          }
+        }
+        return {
+          state: 'complete',
+          downloadedBytes: 1024,
+          totalBytes: 1024,
+          contentType: 'application/vnd.apple.mpegurl',
+          completedSegments: 2,
+          totalSegments: 2
+        }
+      }
+      throw new Error(`unexpected invoke: ${command}`)
+    })
+
+    const manager = new DownloadManager(engine, store, invoke)
+    const probe = await manager.probeVideoOptions(video, episode)
+    expect(probe.unsupportedReason).toBeUndefined()
+    expect(probe.options).toMatchObject([{ kind: 'hls', quality: '720p', label: '720p' }])
+
+    await manager.enqueueVideo(video, episode, '720p', { kind: 'hls' })
+    const completed = await waitForState(store, episode.id, 'complete')
+
+    expect(segmentStarts).toHaveLength(1)
+    expect(completed).toMatchObject({
+      kind: 'hls',
+      localKind: 'hls',
+      playlistIndex: 1,
+      assetCount: 2,
+      completedAssets: 2,
+      downloadedBytes: 1024,
+      totalBytes: 1024
+    })
+    expect(JSON.stringify(completed)).not.toContain('https://remote.test')
+
+    const local = await manager.localVideo(episode.id)
+    expect(local).toMatchObject({
+      kind: 'hls',
+      url: `http://native/offline/${completed.fileId}/1?type=application%2Fvnd.apple.mpegurl`
+    })
+  })
+
+  it('probes, downloads, and serves DASH SegmentBase episodes with localKind dash', async () => {
+    const video = { ...media, type: 'anime' as const }
+    const mpdUrl = 'https://remote.test/ep1/manifest.mpd'
+    const mpdBody = `<?xml version="1.0"?>
+<MPD type="static" mediaPresentationDuration="PT12S">
+  <Period>
+    <AdaptationSet contentType="video" mimeType="video/mp4">
+      <Representation id="v1" bandwidth="1500000" width="1280" height="720" codecs="avc1.4d401f">
+        <BaseURL>video.mp4</BaseURL>
+        <SegmentBase indexRange="100-200"><Initialization range="0-99"/></SegmentBase>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>`
+    const { store } = memoryStore()
+    const { engine } = engineMock(undefined, [{ kind: 'dash', url: mpdUrl }])
+    const invoke = vi.fn(async (command: string): Promise<unknown> => {
+      if (command === 'stream_proxy_base') return 'http://native'
+      if (command === 'fetch_url') return { status: 200, headers: {}, body: mpdBody, url: mpdUrl }
+      if (command === 'start_download_segments') return undefined
+      if (command === 'download_asset_status') {
+        return {
+          state: 'complete',
+          downloadedBytes: 2048,
+          totalBytes: 2048,
+          contentType: 'application/dash+xml',
+          completedSegments: 1,
+          totalSegments: 1
+        }
+      }
+      throw new Error(`unexpected invoke: ${command}`)
+    })
+
+    const manager = new DownloadManager(engine, store, invoke)
+    const probe = await manager.probeVideoOptions(video, episode)
+    expect(probe.options).toMatchObject([{ kind: 'dash', quality: '720p', estimatedBytes: 2_250_000 }])
+
+    await manager.enqueueVideo(video, episode, '720p', { kind: 'dash' })
+    const completed = await waitForState(store, episode.id, 'complete')
+    expect(completed).toMatchObject({ kind: 'dash', localKind: 'dash', playlistIndex: 1 })
+    expect(JSON.stringify(completed)).not.toContain('https://remote.test')
+
+    expect(await manager.localVideo(episode.id)).toMatchObject({
+      kind: 'dash',
+      url: `http://native/offline/${completed.fileId}/1?type=application%2Fdash%2Bxml`
+    })
+  })
+
+  it('tracks live estimatedTotalBytes while downloading HLS and supports dismissing completed items without deleting files', async () => {
+    const video = { ...media, type: 'anime' as const }
+    const masterUrl = 'https://remote.test/est/master.m3u8'
+    const masterBody = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=1280x720\n720.m3u8'
+    const mediaBody = '#EXTM3U\n#EXTINF:4.0,\ns0.ts\n#EXTINF:4.0,\ns1.ts\n#EXTINF:4.0,\ns2.ts\n#EXTINF:4.0,\ns3.ts\n#EXT-X-ENDLIST'
+
+    const { store, saves } = memoryStore()
+    const { engine } = engineMock(undefined, [{ kind: 'hls', url: masterUrl }])
+    let polls = 0
+    const invoke = vi.fn(async (command: string, input?: { args: Record<string, unknown> }): Promise<unknown> => {
+      if (command === 'stream_proxy_base') return 'http://native'
+      if (command === 'fetch_url') {
+        const url = String(input?.args.url)
+        return { status: 200, headers: {}, body: url === masterUrl ? masterBody : mediaBody, url }
+      }
+      if (command === 'start_download_segments') return undefined
+      if (command === 'download_asset_status') {
+        polls += 1
+        if (polls === 1) {
+          return { state: 'downloading', downloadedBytes: 250_000, completedSegments: 1, totalSegments: 4 }
+        }
+        return {
+          state: 'complete',
+          downloadedBytes: 1_000_000,
+          totalBytes: 1_000_000,
+          contentType: 'application/vnd.apple.mpegurl',
+          completedSegments: 4,
+          totalSegments: 4
+        }
+      }
+      throw new Error(`unexpected invoke: ${command}`)
+    })
+
+    const manager = new DownloadManager(engine, store, invoke)
+    await manager.enqueueVideo(video, episode, '720p', { kind: 'hls' })
+    const completed = await waitForState(store, episode.id, 'complete')
+
+    // Initial save had manifest bandwidth estimate (800_000 * 16 / 8 = 1_600_000) and mid-download refined it
+    const downloadingWithEst = saves.find((s) => s.state === 'downloading' && s.estimatedTotalBytes !== undefined)
+    expect(downloadingWithEst?.estimatedTotalBytes).toBeGreaterThan(0)
+    expect(completed.estimatedTotalBytes).toBeUndefined()
+    expect(completed.totalBytes).toBe(1_000_000)
+
+    // Dismissing hides from queue without invoking remove_download_files or breaking localVideo playback
+    await manager.dismiss(completed.id)
+    expect((await store.get(completed.id))?.dismissedFromQueue).toBe(true)
+    expect(invoke).not.toHaveBeenCalledWith('remove_download_files', expect.anything())
+    expect(await manager.localVideo(completed.id)).toBeDefined()
+  })
+
+  it('fails explicitly instead of falling back to the wrong audio track when requested audio disappears', async () => {
+    const video = { ...media, type: 'anime' as const }
+    const { store } = memoryStore()
+    const { engine } = engineMock(undefined, [
+      { kind: 'mp4', quality: '720p', audio: 'Legendado', url: 'https://remote.test/sub.mp4' }
+    ])
+    const invoke = unexpectedInvoke()
+    const manager = new DownloadManager(engine, store, invoke)
+
+    await manager.enqueueVideo(video, episode, '720p', { kind: 'mp4', audio: 'Dublado' })
+    expect((await waitForState(store, episode.id, 'failed')).error).toBe('Audio track not found: Dublado')
+    expect(invoke).not.toHaveBeenCalled()
+  })
+
+  it('surfaces drm unsupportedReason when all streams are DRM-protected', async () => {
+    const video = { ...media, type: 'anime' as const }
+    const { store } = memoryStore()
+    const { engine } = engineMock(undefined, [{ kind: 'hls', url: 'https://remote.test/drm.m3u8' }])
+    const invoke = vi.fn(async (command: string): Promise<unknown> => {
+      if (command === 'fetch_url') {
+        return {
+          status: 200,
+          headers: {},
+          body: '#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://k"\n#EXTINF:4.0,\ns.ts\n#EXT-X-ENDLIST',
+          url: 'https://remote.test/drm.m3u8'
+        }
+      }
+      throw new Error(`unexpected invoke: ${command}`)
+    })
+    const manager = new DownloadManager(engine, store, invoke)
+
+    expect(await manager.probeVideoOptions(video, episode)).toEqual({
+      options: [],
+      unsupportedReason: 'drm'
+    })
+  })
+
+  it('rejects an exact MP4 quality when only HLS is available and kind is mp4', async () => {
     const video = { ...media, type: 'anime' as const }
     const { store } = memoryStore()
     const { engine } = engineMock(undefined, [{ kind: 'hls', quality: '720p', url: 'https://remote.test/video.m3u8' }])
     const invoke = unexpectedInvoke()
     const manager = new DownloadManager(engine, store, invoke)
 
-    expect(await manager.getVideoQualities(video, episode)).toEqual([])
-    await manager.enqueueVideo(video, episode, '720p')
+    await manager.enqueueVideo(video, episode, '720p', { kind: 'mp4' })
 
     expect((await waitForState(store, episode.id, 'failed')).error).toBe('MP4 quality not found: 720p')
     expect(invoke).not.toHaveBeenCalled()

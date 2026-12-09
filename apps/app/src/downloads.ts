@@ -1,8 +1,24 @@
-import type { ChapterContent, Engine, Episode, Media } from '@woyomi/core'
+import type { ChapterContent, Engine, Episode, Media, StreamKind, StreamSource } from '@woyomi/core'
 import { clonePlain, createRandomId } from './compat'
+import { buildDashDownloadPlan, probeDashStream } from './dash-plan'
+import { buildHlsDownloadPlan, probeHlsStream } from './hls-plan'
+import {
+  DownloadUnsupportedError,
+  qualitySortRank,
+  type PlaylistFetchResult,
+  type SegmentDownloadPlan,
+  type UnsupportedDownloadReason,
+  type VideoDownloadOption
+} from './segment-plan'
+
+export type { UnsupportedDownloadReason, VideoDownloadOption } from './segment-plan'
 
 export type DownloadState = 'queued' | 'downloading' | 'complete' | 'failed'
-export type DownloadKind = 'pages' | 'text' | 'mp4'
+export type DownloadKind = 'pages' | 'text' | 'mp4' | 'hls' | 'dash'
+
+export function isVideoDownloadKind(kind: DownloadKind): kind is StreamKind {
+  return kind === 'mp4' || kind === 'hls' || kind === 'dash'
+}
 
 export interface DownloadRecord {
   id: string
@@ -11,11 +27,18 @@ export interface DownloadRecord {
   episode: Episode
   kind: DownloadKind
   quality?: string
+  audio?: string
+  playlistIndex?: number
+  localKind?: StreamKind
   state: DownloadState
   assetCount: number
   completedAssets: number
   downloadedBytes: number
   totalBytes?: number
+  /** Live or manifest-derived total byte estimate while downloading (cleared on completion). */
+  estimatedTotalBytes?: number
+  /** When true, a completed download is hidden from the Downloads queue view while remaining saved offline. */
+  dismissedFromQueue?: boolean
   contentTypes: string[]
   html?: string
   error?: string
@@ -30,6 +53,11 @@ export interface DownloadStore {
   remove(id: string): Promise<void>
 }
 
+export interface VideoProbeResult {
+  options: VideoDownloadOption[]
+  unsupportedReason?: UnsupportedDownloadReason
+}
+
 type Invoke = (cmd: string, args?: { args: Record<string, unknown> }) => Promise<unknown>
 
 type NativeAssetStatus = {
@@ -38,6 +66,8 @@ type NativeAssetStatus = {
   totalBytes?: number
   contentType?: string
   error?: string
+  completedSegments?: number
+  totalSegments?: number
 }
 
 type ActiveAsset = {
@@ -50,12 +80,24 @@ type ActiveAsset = {
 const pollDelayMs = 300
 /** Throttle SQLite progress writes so long video downloads do not fsync every 300ms. */
 const progressPersistIntervalMs = 1500
-/** No byte progress for this long means the native asset is wedged; fail it so the queue can proceed. */
+/** No byte/segment progress for this long means the native job is wedged; fail it so the queue can proceed. */
 const stallTimeoutMs = 60_000
 /** How long removed fileIds are remembered to guard against late async writes. */
 const removedRetentionMs = 10 * 60 * 1000
 /** Bounded transient retries per asset (e.g. a 502 or brief mobile drop on page 48/50). */
 const maxAssetAttempts = 3
+
+const kindPriority: Record<StreamKind, number> = {
+  mp4: 3,
+  hls: 2,
+  dash: 1
+}
+
+const reasonPriority: Record<UnsupportedDownloadReason, number> = {
+  drm: 3,
+  live: 2,
+  unsupported: 1
+}
 
 function isTransientDownloadError(message: string): boolean {
   if (/download removed|cancelled|invalid url|private targets|\bHTTP (?:401|403|404|410)\b/i.test(message)) {
@@ -82,8 +124,18 @@ export class DownloadManager {
     const records = await this.store.list()
     for (const record of records) {
       if (record.state === 'downloading') {
-        const resetBytes = record.kind === 'mp4' || record.completedAssets === 0 ? { downloadedBytes: 0 } : {}
-        await this.save({ ...record, ...resetBytes, state: 'queued', totalBytes: undefined })
+        const isVideo = isVideoDownloadKind(record.kind)
+        const resetProgress =
+          isVideo || record.completedAssets === 0
+            ? { downloadedBytes: 0, ...(isVideo ? { completedAssets: 0 } : {}) }
+            : {}
+        await this.save({
+          ...record,
+          ...resetProgress,
+          state: 'queued',
+          totalBytes: undefined,
+          estimatedTotalBytes: undefined
+        })
       }
     }
     // Best-effort startup sweep of .part leftovers in known directories.
@@ -109,9 +161,85 @@ export class DownloadManager {
     return (await this.store.list()).filter((record) => record.media.id === mediaId && record.state === 'complete')
   }
 
-  async getVideoQualities(media: Media, episode: Episode): Promise<string[]> {
+  async probeVideoOptions(media: Media, episode: Episode): Promise<VideoProbeResult> {
     const streams = await this.engine.getStreams(media.sourceId, media, episode)
-    return [...new Set(streams.filter((stream) => stream.kind === 'mp4').map((stream) => stream.quality ?? 'MP4'))]
+    const collected: VideoDownloadOption[] = []
+    let bestReason: UnsupportedDownloadReason | undefined
+
+    const recordReason = (reason: UnsupportedDownloadReason) => {
+      if (!bestReason || reasonPriority[reason] > reasonPriority[bestReason]) {
+        bestReason = reason
+      }
+    }
+
+    const fetchPlaylist = (url: string, headers?: Record<string, string>) => this.fetchPlaylist(url, headers)
+
+    const probeTasks: Promise<void>[] = []
+    for (const stream of streams) {
+      if (stream.kind === 'mp4') {
+        const quality = stream.quality?.trim() || 'MP4'
+        collected.push({
+          id: `mp4:${stream.audio ?? ''}:${quality}`,
+          label: stream.audio ? `${quality} (${stream.audio})` : quality,
+          kind: 'mp4',
+          quality,
+          audio: stream.audio,
+          sortRank: qualitySortRank(undefined, undefined, quality)
+        })
+        continue
+      }
+      if (stream.kind === 'hls') {
+        probeTasks.push(
+          probeHlsStream(stream, fetchPlaylist)
+            .then((opts) => {
+              collected.push(...opts)
+            })
+            .catch((error: unknown) => {
+              if (error instanceof DownloadUnsupportedError) recordReason(error.reason)
+              else recordReason('unsupported')
+            })
+        )
+        continue
+      }
+      if (stream.kind === 'dash') {
+        probeTasks.push(
+          probeDashStream(stream, fetchPlaylist)
+            .then((opts) => {
+              collected.push(...opts)
+            })
+            .catch((error: unknown) => {
+              if (error instanceof DownloadUnsupportedError) recordReason(error.reason)
+              else recordReason('unsupported')
+            })
+        )
+      }
+    }
+
+    await Promise.all(probeTasks)
+
+    // Deduplicate identical (quality, audio) options preferring MP4 > HLS > DASH.
+    const byKey = new Map<string, VideoDownloadOption>()
+    for (const option of collected) {
+      const key = `${option.audio ?? ''}\0${option.quality}`
+      const existing = byKey.get(key)
+      if (!existing || kindPriority[option.kind] > kindPriority[existing.kind]) {
+        byKey.set(key, option)
+      }
+    }
+
+    const options = [...byKey.values()].sort(
+      (a, b) => b.sortRank - a.sortRank || kindPriority[b.kind] - kindPriority[a.kind]
+    )
+
+    return {
+      options,
+      unsupportedReason: options.length === 0 ? (bestReason ?? (streams.length > 0 ? 'unsupported' : undefined)) : undefined
+    }
+  }
+
+  async getVideoQualities(media: Media, episode: Episode): Promise<string[]> {
+    const { options } = await this.probeVideoOptions(media, episode)
+    return [...new Set(options.map((option) => option.quality))]
   }
 
   enqueueReader(media: Media, episode: Episode): Promise<DownloadRecord> {
@@ -154,10 +282,15 @@ export class DownloadManager {
     return saved
   }
 
-  enqueueVideo(media: Media, episode: Episode, quality: string): Promise<DownloadRecord> {
+  enqueueVideo(
+    media: Media,
+    episode: Episode,
+    quality: string,
+    options?: { kind?: StreamKind; audio?: string }
+  ): Promise<DownloadRecord> {
     const inflight = this.inFlightEnqueue.get(episode.id)
     if (inflight) return inflight
-    const promise = this.enqueueVideoInner(media, episode, quality).finally(() => {
+    const promise = this.enqueueVideoInner(media, episode, quality, options).finally(() => {
       if (this.inFlightEnqueue.get(episode.id) === promise) {
         this.inFlightEnqueue.delete(episode.id)
       }
@@ -166,7 +299,12 @@ export class DownloadManager {
     return promise
   }
 
-  private async enqueueVideoInner(media: Media, episode: Episode, quality: string): Promise<DownloadRecord> {
+  private async enqueueVideoInner(
+    media: Media,
+    episode: Episode,
+    quality: string,
+    options?: { kind?: StreamKind; audio?: string }
+  ): Promise<DownloadRecord> {
     const existing = await this.store.get(episode.id)
     if (existing && existing.state !== 'failed') return existing
     if (existing) await this.invoke('remove_download_files', { args: { fileId: existing.fileId } })
@@ -177,8 +315,9 @@ export class DownloadManager {
       fileId: createRandomId(),
       media: clonePlain(media),
       episode: clonePlain(episode),
-      kind: 'mp4',
+      kind: options?.kind ?? 'mp4',
       quality,
+      audio: options?.audio,
       state: 'queued',
       assetCount: 1,
       completedAssets: 0,
@@ -197,10 +336,38 @@ export class DownloadManager {
     if (!record || record.state !== 'failed') return record
 
     this.pendingPages.delete(record.fileId)
-    const resetVideo = record.kind === 'mp4' ? { downloadedBytes: 0 } : {}
-    const saved = await this.save({ ...record, ...resetVideo, state: 'queued', totalBytes: undefined, error: undefined })
+    if (isVideoDownloadKind(record.kind)) {
+      await this.invoke('remove_download_files', { args: { fileId: record.fileId } }).catch(() => undefined)
+    }
+    const resetVideo = isVideoDownloadKind(record.kind) ? { downloadedBytes: 0, completedAssets: 0 } : {}
+    const saved = await this.save({
+      ...record,
+      ...resetVideo,
+      state: 'queued',
+      totalBytes: undefined,
+      estimatedTotalBytes: undefined,
+      dismissedFromQueue: undefined,
+      error: undefined
+    })
     this.kick()
     return saved
+  }
+
+  /** Hide a completed download from the Downloads queue without deleting its offline files. */
+  async dismiss(id: string): Promise<void> {
+    const record = await this.store.get(id)
+    if (!record || record.state !== 'complete' || record.dismissedFromQueue) return
+    await this.save({ ...record, dismissedFromQueue: true })
+  }
+
+  /** Hide all completed downloads from the Downloads queue without deleting their offline files. */
+  async dismissCompleted(): Promise<void> {
+    const records = await this.store.list()
+    for (const record of records) {
+      if (record.state === 'complete' && !record.dismissedFromQueue) {
+        await this.save({ ...record, dismissedFromQueue: true })
+      }
+    }
   }
 
   async remove(id: string): Promise<void> {
@@ -246,12 +413,18 @@ export class DownloadManager {
     }
   }
 
-  async localVideo(episodeId: string): Promise<{ record: DownloadRecord; url: string } | undefined> {
+  async localVideo(episodeId: string): Promise<{ record: DownloadRecord; url: string; kind: StreamKind } | undefined> {
     const record = await this.store.get(episodeId)
-    if (!record || record.state !== 'complete' || record.kind !== 'mp4') return undefined
+    if (!record || record.state !== 'complete' || !isVideoDownloadKind(record.kind)) return undefined
 
     const base = (await this.invoke('stream_proxy_base')) as string
-    return { record, url: localAssetUrl(base, record, 0) }
+    if (record.kind === 'mp4') {
+      return { record, url: localAssetUrl(base, record, 0), kind: 'mp4' }
+    }
+    const kind = record.localKind ?? record.kind
+    const index = record.playlistIndex ?? 1
+    const fallbackMime = kind === 'dash' ? 'application/dash+xml' : 'application/vnd.apple.mpegurl'
+    return { record, url: localAssetUrl(base, record, index, fallbackMime), kind }
   }
 
   private kick(): void {
@@ -283,15 +456,15 @@ export class DownloadManager {
 
   private async processRecord(initial: DownloadRecord): Promise<void> {
     let record = initial
+    const isVideo = isVideoDownloadKind(record.kind)
     try {
-      if (record.kind === 'mp4') record = { ...record, downloadedBytes: 0 }
+      if (isVideo) record = { ...record, downloadedBytes: 0, completedAssets: 0 }
       record = await this.save({ ...record, state: 'downloading', totalBytes: undefined, error: undefined })
       if (this.isRemoved(record)) return
       if (record.kind === 'pages') await this.processPages(record)
-      else if (record.kind === 'mp4') await this.processVideo(record)
+      else if (isVideo) await this.processVideo(record)
       else throw new Error('text downloads cannot be queued')
     } catch (error) {
-      if (this.isRemoved(record)) return
       const active = this.active?.fileId === record.fileId ? this.active : undefined
       if (active) {
         try {
@@ -302,13 +475,21 @@ export class DownloadManager {
         await active.started.catch(() => undefined)
         await this.waitUntilStopped(active)
       }
+      if (this.isRemoved(record)) {
+        if (active) {
+          await this.invoke('remove_download_files', { args: { fileId: record.fileId } }).catch(() => undefined)
+        }
+        return
+      }
       const latest = await this.store.get(record.id)
       if (!latest || latest.fileId !== record.fileId) return
       await this.save({
         ...latest,
         state: 'failed',
-        downloadedBytes: record.kind === 'mp4' ? 0 : (active?.completedBytes ?? latest.downloadedBytes),
+        downloadedBytes: isVideo ? 0 : (active?.completedBytes ?? latest.downloadedBytes),
+        completedAssets: isVideo ? 0 : latest.completedAssets,
         totalBytes: undefined,
+        estimatedTotalBytes: undefined,
         error: errorMessage(error)
       })
     } finally {
@@ -351,10 +532,196 @@ export class DownloadManager {
 
   private async processVideo(record: DownloadRecord): Promise<void> {
     const streams = await this.engine.getStreams(record.media.sourceId, record.media, record.episode)
-    const quality = record.quality ?? 'MP4'
-    const stream = streams.find((item) => item.kind === 'mp4' && (item.quality ?? 'MP4') === quality)
-    if (!stream) throw new Error(`MP4 quality not found: ${quality}`)
-    await this.downloadAssetWithRetry(record, 0, stream.url, stream.headers ?? {}, true)
+    const candidates = record.audio ? streams.filter((item) => item.audio === record.audio) : streams
+    if (record.audio && candidates.length === 0) {
+      throw new Error(`Audio track not found: ${record.audio}`)
+    }
+
+    if (record.kind === 'mp4') {
+      const quality = record.quality ?? 'MP4'
+      const stream = candidates.find((item) => item.kind === 'mp4' && (item.quality?.trim() || 'MP4') === quality)
+      if (!stream) throw new Error(`MP4 quality not found: ${quality}`)
+      await this.downloadAssetWithRetry(record, 0, stream.url, stream.headers ?? {}, true)
+      return
+    }
+
+    if (record.kind === 'hls') {
+      const quality = record.quality ?? 'HLS'
+      const { plan, stream } = await this.resolveSegmentedPlan(candidates, 'hls', quality, (candidate) =>
+        buildHlsDownloadPlan(candidate, quality, (url, headers) => this.fetchPlaylist(url, headers))
+      )
+      await this.downloadSegments(record, plan, stream.headers ?? {})
+      return
+    }
+
+    if (record.kind === 'dash') {
+      const quality = record.quality ?? 'DASH'
+      const { plan, stream } = await this.resolveSegmentedPlan(candidates, 'dash', quality, (candidate) =>
+        buildDashDownloadPlan(candidate, quality, (url, headers) => this.fetchPlaylist(url, headers))
+      )
+      await this.downloadSegments(record, plan, stream.headers ?? {})
+      return
+    }
+
+    throw new Error(`Unsupported video download kind: ${record.kind}`)
+  }
+
+  private async resolveSegmentedPlan(
+    candidates: StreamSource[],
+    kind: 'hls' | 'dash',
+    quality: string,
+    build: (stream: StreamSource) => Promise<SegmentDownloadPlan>
+  ): Promise<{ plan: SegmentDownloadPlan; stream: StreamSource }> {
+    const matchingKind = candidates.filter((item) => item.kind === kind)
+    if (matchingKind.length === 0) {
+      throw new Error(`${kind.toUpperCase()} stream not found for quality: ${quality}`)
+    }
+    // Prefer a stream whose declared quality directly matches before probing others.
+    const ordered = [
+      ...matchingKind.filter((item) => item.quality?.trim() === quality),
+      ...matchingKind.filter((item) => item.quality?.trim() !== quality)
+    ]
+    let lastError: unknown
+    for (const stream of ordered) {
+      try {
+        const plan = await build(stream)
+        return { plan, stream }
+      } catch (error) {
+        lastError = error
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error(`${kind.toUpperCase()} quality not found: ${quality}`)
+  }
+
+  private async fetchPlaylist(url: string, headers?: Record<string, string>): Promise<PlaylistFetchResult> {
+    const raw = (await this.invoke('fetch_url', {
+      args: {
+        url,
+        method: 'GET',
+        headers: headers ?? {},
+        dom: false,
+        allowPrivate: false
+      }
+    })) as { status?: unknown; headers?: unknown; body?: unknown; url?: unknown } | undefined
+    if (!raw || typeof raw.status !== 'number' || typeof raw.body !== 'string') {
+      throw new Error('fetch_url returned an invalid playlist response')
+    }
+    if (raw.status < 200 || raw.status >= 300) {
+      throw new Error(`Playlist request returned HTTP ${raw.status}`)
+    }
+    const responseHeaders =
+      raw.headers && typeof raw.headers === 'object' ? (raw.headers as Record<string, string>) : {}
+    const finalUrl = typeof raw.url === 'string' && raw.url.length > 0 ? raw.url : url
+    return { body: raw.body, finalUrl, headers: responseHeaders }
+  }
+
+  private async downloadSegments(
+    initial: DownloadRecord,
+    plan: SegmentDownloadPlan,
+    headers: Record<string, string>
+  ): Promise<DownloadRecord> {
+    if (this.isRemoved(initial)) throw new Error('download removed')
+    let record = await this.save({
+      ...initial,
+      assetCount: plan.totalSegments,
+      completedAssets: 0,
+      downloadedBytes: 0,
+      totalBytes: undefined,
+      estimatedTotalBytes: plan.estimatedBytes
+    })
+    if (this.isRemoved(record)) throw new Error('download removed')
+
+    const started = this.invoke('start_download_segments', {
+      args: {
+        fileId: record.fileId,
+        index: 0,
+        headers,
+        tracks: plan.tracks,
+        manifest: plan.manifest
+      }
+    })
+    this.active = { fileId: record.fileId, index: 0, completedBytes: 0, started }
+    await started
+
+    let lastReportedBytes = -1
+    let lastReportedSegments = -1
+    let lastSavedBytes = -1
+    let lastSavedSegments = -1
+    let lastSavedTotal: number | undefined
+    let lastSavedEstimate: number | undefined = plan.estimatedBytes
+    let lastSavedAt = 0
+    let lastProgressAt = Date.now()
+
+    while (true) {
+      await delay(pollDelayMs)
+      if (this.isRemoved(record)) throw new Error('download removed')
+      const status = (await this.invoke('download_asset_status', {
+        args: { fileId: record.fileId, index: 0 }
+      })) as NativeAssetStatus
+      if (status.state === 'failed' || status.state === 'cancelled') {
+        throw new Error(status.error ?? `download ${status.state}`)
+      }
+
+      const completedSegments = status.completedSegments ?? 0
+      const totalSegments = status.totalSegments ?? plan.totalSegments
+      if (status.state === 'downloading') {
+        const now = Date.now()
+        if (status.downloadedBytes !== lastReportedBytes || completedSegments !== lastReportedSegments) {
+          lastReportedBytes = status.downloadedBytes
+          lastReportedSegments = completedSegments
+          lastProgressAt = now
+        } else if (now - lastProgressAt > stallTimeoutMs) {
+          throw new Error('download stalled: no progress')
+        }
+        const exactTotal = status.totalBytes !== undefined && status.totalBytes > 0 ? status.totalBytes : undefined
+        const estimatedTotal = exactTotal
+          ? undefined
+          : estimateSegmentedTotalBytes(status.downloadedBytes, completedSegments, totalSegments, plan.estimatedBytes)
+        const changed =
+          status.downloadedBytes !== lastSavedBytes
+          || completedSegments !== lastSavedSegments
+          || exactTotal !== lastSavedTotal
+          || estimatedTotal !== lastSavedEstimate
+        if (changed && (lastSavedAt === 0 || now - lastSavedAt >= progressPersistIntervalMs)) {
+          record = await this.save({
+            ...record,
+            assetCount: totalSegments,
+            completedAssets: completedSegments,
+            downloadedBytes: status.downloadedBytes,
+            totalBytes: exactTotal,
+            estimatedTotalBytes: estimatedTotal
+          })
+          lastSavedBytes = status.downloadedBytes
+          lastSavedSegments = completedSegments
+          lastSavedTotal = exactTotal
+          lastSavedEstimate = estimatedTotal
+          lastSavedAt = now
+        }
+        continue
+      }
+
+      const manifestMime =
+        status.contentType
+        ?? (plan.localKind === 'dash' ? 'application/dash+xml' : 'application/vnd.apple.mpegurl')
+      const contentTypes = Array.from({ length: Math.max(record.contentTypes.length, plan.playlistIndex + 1) }, (_, idx) => {
+        if (idx === plan.playlistIndex) return manifestMime
+        return record.contentTypes[idx] ?? ''
+      })
+      record = await this.save({
+        ...record,
+        state: 'complete',
+        assetCount: totalSegments,
+        completedAssets: totalSegments,
+        downloadedBytes: status.downloadedBytes,
+        totalBytes: status.downloadedBytes,
+        estimatedTotalBytes: undefined,
+        playlistIndex: plan.playlistIndex,
+        localKind: plan.localKind,
+        contentTypes
+      })
+      if (this.active?.fileId === record.fileId) this.active = undefined
+      return record
+    }
   }
 
   private async downloadAssetWithRetry(
@@ -433,12 +800,18 @@ export class DownloadManager {
 
       const contentTypes = [...record.contentTypes]
       contentTypes[index] = status.contentType ?? 'application/octet-stream'
+      const completedCount = index + 1
+      const pageEstimate =
+        !last && record.kind === 'pages' && record.assetCount > 0 && downloadedBytes > 0
+          ? Math.max(downloadedBytes, Math.round((downloadedBytes / completedCount) * record.assetCount))
+          : undefined
       record = await this.save({
         ...record,
         state: last ? 'complete' : 'downloading',
-        completedAssets: index + 1,
+        completedAssets: completedCount,
         downloadedBytes,
-        totalBytes: downloadedBytes,
+        totalBytes: last ? downloadedBytes : undefined,
+        estimatedTotalBytes: pageEstimate,
         contentTypes
       })
       if (this.active?.fileId === record.fileId) this.active = undefined
@@ -501,8 +874,29 @@ export class DownloadManager {
   }
 }
 
-function localAssetUrl(base: string, record: DownloadRecord, index: number): string {
-  const contentType = record.contentTypes[index] ?? 'application/octet-stream'
+function estimateSegmentedTotalBytes(
+  downloadedBytes: number,
+  completedSegments: number,
+  totalSegments: number,
+  initialEstimate?: number
+): number | undefined {
+  if (totalSegments <= 0) return initialEstimate
+  const measured =
+    completedSegments > 0 && downloadedBytes > 0
+      ? Math.round((downloadedBytes / completedSegments) * totalSegments)
+      : undefined
+  if (measured !== undefined && initialEstimate !== undefined && initialEstimate > 0) {
+    // Blend manifest bandwidth estimate smoothly toward measured segment average.
+    const weight = Math.min(1, completedSegments / Math.min(totalSegments, 8))
+    return Math.max(downloadedBytes, Math.round(initialEstimate * (1 - weight) + measured * weight))
+  }
+  if (measured !== undefined) return Math.max(downloadedBytes, measured)
+  if (initialEstimate !== undefined && initialEstimate > 0) return Math.max(downloadedBytes, initialEstimate)
+  return undefined
+}
+
+function localAssetUrl(base: string, record: DownloadRecord, index: number, fallbackType = 'application/octet-stream'): string {
+  const contentType = record.contentTypes[index] ?? fallbackType
   return `${base}/offline/${record.fileId}/${index}?type=${encodeURIComponent(contentType)}`
 }
 

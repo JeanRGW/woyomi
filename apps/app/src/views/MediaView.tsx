@@ -3,14 +3,33 @@ import { marked } from 'marked'
 import { sanitizeHtml } from '../sanitize'
 import { isVideoType, type Episode, type LibraryEntry, type LibraryStatus, type Media } from '@woyomi/core'
 import { isTauri, proxiedHref, type AppRuntime } from '../runtime'
-import type { DownloadRecord } from '../downloads'
+import type { DownloadRecord, VideoDownloadOption } from '../downloads'
+import {
+  clearScopedQualityPref,
+  detectAvailableAudioModes,
+  filterOptionsByAudio,
+  HIGHEST_QUALITY_TOKEN,
+  isHighestQualityToken,
+  loadDefaultAudioMode,
+  loadDefaultQualityOrder,
+  loadEffectiveQualityPref,
+  loadScopedQualityPref,
+  mergeQualityPreference,
+  pickHighestOption,
+  resolveAutoDownloadQuality,
+  saveScopedQualityPref,
+  type AudioPreferenceMode,
+  type DownloadQualityScope,
+  type EffectiveQualityPref,
+  type QualityPromptReason
+} from '../download-quality'
 import { navigate } from '../App'
-import { formatEpisodeLabel } from '../format'
+import { formatBytes, formatEpisodeLabel } from '../format'
 import { Icon } from '../icons'
-import { useT } from '../i18n'
+import { useLocale, useT } from '../i18n'
 import { useToast } from '../toast'
 import { libraryStatusLabelKey, mediaStatusLabelKey, mediaTypeLabelKey } from '../i18n/messages'
-import { BackButton, Banner, Btn, CoverArt, EpisodeRow, MediaDetailSkeleton, Modal, Page, SelectInput, TextInput } from '../components'
+import { BackButton, Banner, Btn, CoverArt, EpisodeRow, MediaDetailSkeleton, Modal, Page, SelectInput, TextInput, Toggle } from '../components'
 
 const STATUSES: LibraryStatus[] = ['reading', 'plan', 'completed', 'dropped', 'paused']
 const EPISODE_PAGE_SIZE = 100
@@ -26,6 +45,7 @@ function coverRequestChanged(previous: Media, current: Media): boolean {
 
 export function MediaView({ runtime, sourceId, mediaId }: { runtime: AppRuntime; sourceId: string; mediaId: string }) {
   const t = useT()
+  const locale = useLocale()
   const { showToast } = useToast()
   const [media, setMedia] = useState<Awaited<ReturnType<AppRuntime['engine']['getMedia']>> | null>(null)
   const [episodes, setEpisodes] = useState<Episode[]>([])
@@ -33,7 +53,15 @@ export function MediaView({ runtime, sourceId, mediaId }: { runtime: AppRuntime;
   const [seen, setSeen] = useState<Set<string>>(new Set())
   const [downloads, setDownloads] = useState<DownloadRecord[]>([])
   const [qualityEpisode, setQualityEpisode] = useState<Episode>()
-  const [qualities, setQualities] = useState<string[]>([])
+  const [qualities, setQualities] = useState<VideoDownloadOption[]>([])
+  const [qualityPromptReason, setQualityPromptReason] = useState<QualityPromptReason>('initial')
+  const [qualityHintValue, setQualityHintValue] = useState<string>()
+  const [selectedAudioMode, setSelectedAudioMode] = useState<AudioPreferenceMode>('any')
+  const [rememberQuality, setRememberQuality] = useState(true)
+  const [rememberScope, setRememberScope] = useState<DownloadQualityScope>('media')
+  const [savedQualityPref, setSavedQualityPref] = useState<EffectiveQualityPref>()
+  const [qualityPrefModalOpen, setQualityPrefModalOpen] = useState(false)
+  const [confirmDeleteEpisode, setConfirmDeleteEpisode] = useState<Episode>()
   const [busyEpisodeId, setBusyEpisodeId] = useState<string | null>(null)
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('asc')
   const [episodeQuery, setEpisodeQuery] = useState('')
@@ -44,6 +72,7 @@ export function MediaView({ runtime, sourceId, mediaId }: { runtime: AppRuntime;
   const [coverOverride, setCoverOverride] = useState<string>()
   const [offlineSnapshot, setOfflineSnapshot] = useState(false)
   const loadSeqRef = useRef(0)
+  const prefSeqRef = useRef(0)
   const synopsisRef = useRef<HTMLDivElement>(null)
 
   const load = useCallback(async () => {
@@ -57,6 +86,8 @@ export function MediaView({ runtime, sourceId, mediaId }: { runtime: AppRuntime;
     setOfflineSnapshot(false)
     setBusyEpisodeId(null)
     setQualityEpisode(undefined)
+    setQualityPrefModalOpen(false)
+    setConfirmDeleteEpisode(undefined)
     try {
       const [m, eps] = await Promise.all([runtime.engine.getMedia(sourceId, mediaId), runtime.engine.getEpisodes(sourceId, mediaId)])
       if (!alive()) return
@@ -131,6 +162,21 @@ export function MediaView({ runtime, sourceId, mediaId }: { runtime: AppRuntime;
       unsubscribe()
     }
   }, [runtime.downloads, sourceId, mediaId])
+
+  const refreshSavedQualityPref = useCallback(async () => {
+    if (!runtime.downloads) return
+    const seq = ++prefSeqRef.current
+    const pref = await loadEffectiveQualityPref(runtime.engine.prefs, `${sourceId}/${mediaId}`, sourceId)
+    if (prefSeqRef.current === seq) setSavedQualityPref(pref)
+  }, [runtime.downloads, runtime.engine.prefs, sourceId, mediaId])
+
+  useEffect(() => {
+    setSavedQualityPref(undefined)
+    void refreshSavedQualityPref()
+    return () => {
+      prefSeqRef.current += 1
+    }
+  }, [refreshSavedQualityPref])
 
   const downloadsByEpisode = useMemo(() => new Map(downloads.map((record) => [record.id, record])), [downloads])
 
@@ -234,24 +280,51 @@ export function MediaView({ runtime, sourceId, mediaId }: { runtime: AppRuntime;
         })
         return
       }
-      const available = await manager.getVideoQualities(media, episode)
+      const { options: available, unsupportedReason } = await manager.probeVideoOptions(media, episode)
       if (loadSeqRef.current !== seq) return
       if (available.length === 0) {
-        const streams = await runtime.engine.getStreams(sourceId, media, episode).catch(() => [])
-        if (loadSeqRef.current !== seq) return
         // Expected outcome, not just an edge case: surface it as a toast so
         // scrolled-down users see it, and keep the Banner as the persistent
         // record. Also releases the row button (the success path clears it
         // later in chooseQuality, which never runs from here).
-        const message = t(streams.some((s) => s.kind === 'dash') ? 'downloads.dashUnsupported' : 'downloads.hlsUnsupported')
+        const key =
+          unsupportedReason === 'drm'
+            ? 'downloads.drmUnsupported'
+            : unsupportedReason === 'live'
+              ? 'downloads.liveUnsupported'
+              : 'downloads.formatUnsupported'
+        const message = t(key)
         setError(message)
         showToast(message, { tone: 'error', icon: 'download', duration: 6000 })
         setBusyEpisodeId(null)
         return
       }
-      const saved = await runtime.engine.prefs.get<string>('__app', 'downloads.videoQuality').catch(() => undefined)
+      const [effectivePref, defaultOrder, defaultAudioMode] = await Promise.all([
+        loadEffectiveQualityPref(runtime.engine.prefs, media.id, media.sourceId),
+        loadDefaultQualityOrder(runtime.engine.prefs),
+        loadDefaultAudioMode(runtime.engine.prefs)
+      ])
       if (loadSeqRef.current !== seq) return
-      setQualities(saved && available.includes(saved) ? [saved, ...available.filter((quality) => quality !== saved)] : available)
+      const resolution = resolveAutoDownloadQuality(available, effectivePref, defaultOrder, defaultAudioMode)
+      if (resolution.action === 'auto') {
+        await enqueueChosenVideo(episode, resolution.option)
+        setBusyEpisodeId(null)
+        return
+      }
+      const initialAudioMode =
+        resolution.reason === 'audioUnavailable'
+          ? 'any'
+          : (effectivePref?.pref.audioMode ?? defaultAudioMode)
+      setQualities(resolution.options)
+      setQualityPromptReason(resolution.reason)
+      setQualityHintValue(
+        resolution.reason === 'audioUnavailable'
+          ? resolution.missingAudioMode
+          : (resolution.highlightedQuality ?? resolution.missingQuality)
+      )
+      setSelectedAudioMode(initialAudioMode)
+      setRememberQuality(true)
+      setRememberScope(effectivePref?.scope ?? 'media')
       setQualityEpisode(episode)
     } catch (e) {
       if (loadSeqRef.current !== seq) return
@@ -266,21 +339,38 @@ export function MediaView({ runtime, sourceId, mediaId }: { runtime: AppRuntime;
     }
   }
 
-  async function chooseQuality(quality: string) {
+  async function enqueueChosenVideo(episode: Episode, option: VideoDownloadOption) {
+    if (!runtime.downloads || !media) return
+    await runtime.downloads.enqueueVideo(media, episode, option.quality, {
+      kind: option.kind,
+      audio: option.audio
+    })
+    await runtime.cacheMediaPage(media, episodes)
+    const epName = formatEpisodeLabel(t, episode, 'episode')
+    showToast(t('downloads.queuedQualityToast', { name: epName, quality: option.label }), {
+      icon: 'download',
+      tone: 'ok',
+      action: {
+        label: t('downloads.viewDownloads'),
+        onClick: () => navigate({ name: 'downloads' })
+      }
+    })
+  }
+
+  async function chooseQuality(option: VideoDownloadOption, opts?: { asHighest?: boolean }) {
     if (!runtime.downloads || !media || !qualityEpisode) return
     try {
-      await runtime.downloads.enqueueVideo(media, qualityEpisode, quality)
-      await runtime.engine.prefs.set('__app', 'downloads.videoQuality', quality)
-      await runtime.cacheMediaPage(media, episodes)
-      const epName = formatEpisodeLabel(t, qualityEpisode, 'episode')
-      showToast(t('downloads.queuedToast', { name: epName }), {
-        icon: 'download',
-        tone: 'ok',
-        action: {
-          label: t('downloads.viewDownloads'),
-          onClick: () => navigate({ name: 'downloads' })
-        }
-      })
+      if (rememberQuality) {
+        const scopeId = rememberScope === 'media' ? media.id : media.sourceId
+        const previous = await loadScopedQualityPref(runtime.engine.prefs, rememberScope, scopeId)
+        const updated = mergeQualityPreference(previous, option, qualities, qualityPromptReason, {
+          asHighest: opts?.asHighest,
+          audioMode: selectedAudioMode
+        })
+        await saveScopedQualityPref(runtime.engine.prefs, rememberScope, scopeId, updated)
+        await refreshSavedQualityPref()
+      }
+      await enqueueChosenVideo(qualityEpisode, option)
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e)
       setError(message)
@@ -289,6 +379,50 @@ export function MediaView({ runtime, sourceId, mediaId }: { runtime: AppRuntime;
       setBusyEpisodeId(null)
       setQualityEpisode(undefined)
     }
+  }
+
+  async function removeDownloadedEpisode(episode: Episode) {
+    const manager = runtime.downloads
+    if (!manager || !media) return
+    try {
+      await manager.remove(episode.id)
+      await runtime.cleanupMediaPage(media.id)
+      showToast(t('downloads.deletedToast'), { icon: 'trash' })
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : String(e), { tone: 'error' })
+    }
+  }
+
+  async function updateSavedQualityPref(nextOrder: string[], nextAudioMode?: AudioPreferenceMode) {
+    if (!media || !savedQualityPref) return
+    const scope = savedQualityPref.scope
+    const scopeId = scope === 'media' ? media.id : media.sourceId
+    const audioMode = nextAudioMode !== undefined ? nextAudioMode : savedQualityPref.pref.audioMode
+    try {
+      if (nextOrder.length === 0 && (!audioMode || audioMode === 'any')) {
+        await clearScopedQualityPref(runtime.engine.prefs, scope, scopeId)
+        setQualityPrefModalOpen(false)
+      } else {
+        await saveScopedQualityPref(runtime.engine.prefs, scope, scopeId, {
+          ...savedQualityPref.pref,
+          order: nextOrder,
+          audioMode: audioMode && audioMode !== 'any' ? audioMode : undefined
+        })
+      }
+      await refreshSavedQualityPref()
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : String(e), { tone: 'error' })
+    }
+  }
+
+  function formatQualityToken(token: string): string {
+    return isHighestQualityToken(token) ? t('downloads.highestAvailable') : token
+  }
+
+  function formatAudioModeLabel(mode: AudioPreferenceMode): string {
+    if (mode === 'dub') return t('downloads.audioDub')
+    if (mode === 'sub') return t('downloads.audioSub')
+    return t('downloads.audioAny')
   }
 
   async function markAllSeen() {
@@ -461,7 +595,28 @@ export function MediaView({ runtime, sourceId, mediaId }: { runtime: AppRuntime;
           <h2 className="text-sm font-bold uppercase tracking-wider text-muted">
             {t(video ? 'media.episodeCount' : 'media.chapterCount', { count: filteredEpisodes.length })}
           </h2>
-          <div className="flex items-center gap-1.5 sm:gap-2">
+          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+            {video && runtime.downloads && savedQualityPref && (
+              <Btn
+                variant="soft"
+                className="min-h-8 gap-1.5 px-2.5 text-xs"
+                onClick={() => setQualityPrefModalOpen(true)}
+                title={t('downloads.manageQualityPref')}
+                aria-label={t('downloads.manageQualityPref')}
+              >
+                <Icon name="sliders" size={13} />
+                <span className="max-w-44 truncate">
+                  {[
+                    savedQualityPref.pref.order.map(formatQualityToken).join(' › '),
+                    savedQualityPref.pref.audioMode && savedQualityPref.pref.audioMode !== 'any'
+                      ? formatAudioModeLabel(savedQualityPref.pref.audioMode)
+                      : ''
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </span>
+              </Btn>
+            )}
             <Btn
               variant="ghost"
               className="min-h-8 px-2.5 text-xs"
@@ -511,6 +666,7 @@ export function MediaView({ runtime, sourceId, mediaId }: { runtime: AppRuntime;
               downloadState={downloadsByEpisode.get(ep.id)?.state}
               busy={busyEpisodeId === ep.id}
               onDownload={runtime.downloads ? () => void downloadEpisode(ep) : undefined}
+              onRemoveDownload={runtime.downloads ? () => setConfirmDeleteEpisode(ep) : undefined}
             />
           ))}
           {filteredEpisodes.length > visibleEpisodeCount && (
@@ -542,16 +698,301 @@ export function MediaView({ runtime, sourceId, mediaId }: { runtime: AppRuntime;
             <Icon name="x" size={18} />
           </Btn>
         </div>
-        <div className="mt-4 flex flex-col gap-2">
-          {qualities.map((quality) => (
-            <Btn key={quality} variant="soft" onClick={() => void chooseQuality(quality)}>
-              {t('downloads.quality', { quality })}
-            </Btn>
-          ))}
+        {qualityPromptReason === 'higherAvailable' && qualityHintValue && (
+          <p className="mt-3 rounded-xl bg-accent-soft px-3 py-2 text-xs font-semibold text-accent">
+            {t('downloads.higherQualityHint', { quality: qualityHintValue })}
+          </p>
+        )}
+        {qualityPromptReason === 'unavailable' && qualityHintValue && (
+          <p className="mt-3 rounded-xl bg-surface-2 px-3 py-2 text-xs font-medium text-muted">
+            {t('downloads.qualityUnavailableHint', { quality: formatQualityToken(qualityHintValue) })}
+          </p>
+        )}
+        {qualityPromptReason === 'audioUnavailable' && (qualityHintValue === 'dub' || qualityHintValue === 'sub') && (
+          <p className="mt-3 rounded-xl bg-surface-2 px-3 py-2 text-xs font-medium text-muted">
+            {t('downloads.audioUnavailableHint', { audio: formatAudioModeLabel(qualityHintValue) })}
+          </p>
+        )}
+        {(() => {
+          const { hasDub, hasSub } = detectAvailableAudioModes(qualities)
+          const visibleOptions = filterOptionsByAudio(qualities, selectedAudioMode)
+          const activeOptions = visibleOptions.length > 0 ? visibleOptions : qualities
+          const highestOption = pickHighestOption(activeOptions)
+          return (
+            <>
+              {(hasDub || hasSub) && (
+                <div className="mt-3 flex gap-1.5">
+                  {(['any', ...(hasSub ? (['sub'] as const) : []), ...(hasDub ? (['dub'] as const) : [])] as AudioPreferenceMode[]).map(
+                    (mode) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        aria-pressed={selectedAudioMode === mode}
+                        onClick={() => setSelectedAudioMode(mode)}
+                        className={`min-h-8 flex-1 cursor-pointer rounded-lg px-2.5 text-xs font-semibold transition-colors ${
+                          selectedAudioMode === mode
+                            ? 'bg-accent text-white'
+                            : 'bg-surface-2 text-muted hover:text-fg'
+                        }`}
+                      >
+                        {mode === 'any'
+                          ? t('downloads.audioAny')
+                          : mode === 'sub'
+                            ? t('downloads.alwaysSub')
+                            : t('downloads.alwaysDub')}
+                      </button>
+                    )
+                  )}
+                </div>
+              )}
+              <div className="mt-4 flex flex-col gap-2">
+                {highestOption && activeOptions.length > 1 && (
+                  <Btn
+                    variant="primary"
+                    onClick={() => void chooseQuality(highestOption, { asHighest: true })}
+                  >
+                    {t('downloads.highestAvailableWithOption', { quality: highestOption.label })}
+                  </Btn>
+                )}
+                {activeOptions.map((option) => {
+                  const isHighlighted =
+                    qualityPromptReason === 'higherAvailable' && option.quality === qualityHintValue
+                  const isSoleOption = activeOptions.length <= 1
+                  return (
+                    <Btn
+                      key={option.id}
+                      variant={isSoleOption ? 'primary' : isHighlighted ? 'outline' : 'soft'}
+                      className={isHighlighted && !isSoleOption ? 'border-accent text-accent' : undefined}
+                      onClick={() => void chooseQuality(option)}
+                    >
+                      {option.estimatedBytes
+                        ? t('downloads.qualityWithSize', {
+                            quality: option.label,
+                            size: formatBytes(option.estimatedBytes, locale)
+                          })
+                        : t('downloads.quality', { quality: option.label })}
+                    </Btn>
+                  )
+                })}
+              </div>
+            </>
+          )
+        })()}
+        <div className="mt-4 rounded-xl border border-line-soft bg-surface-2/60 p-3">
+          <div className="flex items-center justify-between gap-3">
+            <span className="text-xs font-semibold text-fg">{t('downloads.rememberQuality')}</span>
+            <Toggle
+              checked={rememberQuality}
+              label={t('downloads.rememberQuality')}
+              onChange={setRememberQuality}
+            />
+          </div>
+          {rememberQuality && (
+            <div className="mt-2.5 flex gap-1.5">
+              <button
+                type="button"
+                aria-pressed={rememberScope === 'media'}
+                onClick={() => setRememberScope('media')}
+                className={`min-h-8 flex-1 cursor-pointer rounded-lg px-2.5 text-xs font-semibold transition-colors ${
+                  rememberScope === 'media' ? 'bg-accent text-white' : 'bg-surface text-muted hover:text-fg'
+                }`}
+              >
+                {t('downloads.rememberForTitle')}
+              </button>
+              <button
+                type="button"
+                aria-pressed={rememberScope === 'source'}
+                onClick={() => setRememberScope('source')}
+                className={`min-h-8 flex-1 cursor-pointer rounded-lg px-2.5 text-xs font-semibold transition-colors ${
+                  rememberScope === 'source' ? 'bg-accent text-white' : 'bg-surface text-muted hover:text-fg'
+                }`}
+              >
+                {t('downloads.rememberForSource')}
+              </button>
+            </div>
+          )}
+        </div>
+        <div className="mt-3 flex flex-col">
           <Btn variant="ghost" onClick={closeQualityModal}>
             {t('downloads.cancel')}
           </Btn>
         </div>
+      </Modal>
+      <Modal
+        open={qualityPrefModalOpen && !!savedQualityPref}
+        onClose={() => setQualityPrefModalOpen(false)}
+        labelledBy="quality-pref-modal-title"
+      >
+        <div className="flex items-center justify-between gap-3">
+          <h2 id="quality-pref-modal-title" className="text-lg font-bold">
+            {t('downloads.manageQualityPref')}
+          </h2>
+          <Btn
+            variant="ghost"
+            className="size-10 px-0"
+            onClick={() => setQualityPrefModalOpen(false)}
+            aria-label={t('common.close')}
+            title={t('common.close')}
+          >
+            <Icon name="x" size={18} />
+          </Btn>
+        </div>
+        {savedQualityPref && (
+          <div className="mt-3 flex flex-col gap-3">
+            <p className="text-xs text-muted">
+              {t(savedQualityPref.scope === 'media' ? 'downloads.prefScopeTitleHint' : 'downloads.prefScopeSourceHint')}
+            </p>
+            <div className="flex flex-col gap-1.5">
+              <span className="text-xs font-semibold text-muted">{t('downloads.preferredAudioLabel')}</span>
+              <div className="flex gap-1.5">
+                {(['any', 'sub', 'dub'] as AudioPreferenceMode[]).map((mode) => {
+                  const current = savedQualityPref.pref.audioMode ?? 'any'
+                  return (
+                    <button
+                      key={mode}
+                      type="button"
+                      aria-pressed={current === mode}
+                      onClick={() => void updateSavedQualityPref(savedQualityPref.pref.order, mode)}
+                      className={`min-h-8 flex-1 cursor-pointer rounded-lg px-2.5 text-xs font-semibold transition-colors ${
+                        current === mode ? 'bg-accent text-white' : 'bg-surface-2 text-muted hover:text-fg'
+                      }`}
+                    >
+                      {mode === 'any'
+                        ? t('downloads.audioAny')
+                        : mode === 'sub'
+                          ? t('downloads.alwaysSub')
+                          : t('downloads.alwaysDub')}
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+            <div className="flex flex-col gap-1.5">
+              {savedQualityPref.pref.order.map((quality, index) => (
+                <div
+                  key={quality}
+                  className="flex items-center gap-2 rounded-xl border border-line-soft bg-surface-2/60 px-3 py-2"
+                >
+                  <span className="w-5 text-xs font-bold text-faint">{index + 1}.</span>
+                  <span className="min-w-0 flex-1 truncate text-sm font-semibold">{formatQualityToken(quality)}</span>
+                  <Btn
+                    variant="soft"
+                    className="size-9 shrink-0 px-0"
+                    disabled={index === 0}
+                    onClick={() => {
+                      const next = [...savedQualityPref.pref.order]
+                      const prev = next[index - 1]
+                      if (prev === undefined) return
+                      next[index - 1] = quality
+                      next[index] = prev
+                      void updateSavedQualityPref(next)
+                    }}
+                    aria-label={t('downloads.moveUp')}
+                    title={t('downloads.moveUp')}
+                  >
+                    <Icon name="chevronLeft" size={16} className="rotate-90" />
+                  </Btn>
+                  <Btn
+                    variant="soft"
+                    className="size-9 shrink-0 px-0"
+                    disabled={index === savedQualityPref.pref.order.length - 1}
+                    onClick={() => {
+                      const next = [...savedQualityPref.pref.order]
+                      const following = next[index + 1]
+                      if (following === undefined) return
+                      next[index + 1] = quality
+                      next[index] = following
+                      void updateSavedQualityPref(next)
+                    }}
+                    aria-label={t('downloads.moveDown')}
+                    title={t('downloads.moveDown')}
+                  >
+                    <Icon name="chevronRight" size={16} className="rotate-90" />
+                  </Btn>
+                  <Btn
+                    variant="ghost"
+                    className="size-9 shrink-0 px-0 text-muted hover:text-danger"
+                    onClick={() => {
+                      void updateSavedQualityPref(savedQualityPref.pref.order.filter((q) => q !== quality))
+                    }}
+                    aria-label={t('downloads.removeQuality')}
+                    title={t('downloads.removeQuality')}
+                  >
+                    <Icon name="x" size={16} />
+                  </Btn>
+                </div>
+              ))}
+              {!savedQualityPref.pref.order.some(isHighestQualityToken) && (
+                <Btn
+                  variant="soft"
+                  className="min-h-8 text-xs"
+                  onClick={() => void updateSavedQualityPref([HIGHEST_QUALITY_TOKEN, ...savedQualityPref.pref.order])}
+                >
+                  <Icon name="plus" size={12} />
+                  {t('downloads.highestAvailable')}
+                </Btn>
+              )}
+            </div>
+            <div className="flex flex-wrap justify-between gap-2 pt-1">
+              <Btn variant="danger" onClick={() => void updateSavedQualityPref([], 'any')}>
+                {t('downloads.resetQualityPref')}
+              </Btn>
+              <Btn variant="soft" onClick={() => setQualityPrefModalOpen(false)}>
+                {t('common.close')}
+              </Btn>
+            </div>
+          </div>
+        )}
+      </Modal>
+      <Modal
+        open={!!confirmDeleteEpisode}
+        onClose={() => setConfirmDeleteEpisode(undefined)}
+        labelledBy="media-delete-download-title"
+      >
+        <div className="flex items-center justify-between gap-3">
+          <h2 id="media-delete-download-title" className="text-lg font-bold">
+            {t('downloads.deleteConfirmTitle')}
+          </h2>
+          <Btn
+            variant="ghost"
+            className="size-10 px-0"
+            onClick={() => setConfirmDeleteEpisode(undefined)}
+            aria-label={t('common.close')}
+            title={t('common.close')}
+          >
+            <Icon name="x" size={18} />
+          </Btn>
+        </div>
+        {confirmDeleteEpisode && (
+          <>
+            <p className="mt-2 text-sm text-muted">
+              {t('downloads.deleteConfirmHint', {
+                name: formatEpisodeLabel(t, confirmDeleteEpisode, video ? 'episode' : 'chapter'),
+                size: formatBytes(
+                  downloadsByEpisode.get(confirmDeleteEpisode.id)?.totalBytes
+                    ?? downloadsByEpisode.get(confirmDeleteEpisode.id)?.downloadedBytes
+                    ?? 0,
+                  locale
+                )
+              })}
+            </p>
+            <div className="mt-5 flex justify-end gap-2">
+              <Btn variant="ghost" onClick={() => setConfirmDeleteEpisode(undefined)}>
+                {t('downloads.cancel')}
+              </Btn>
+              <Btn
+                variant="danger"
+                onClick={() => {
+                  const target = confirmDeleteEpisode
+                  setConfirmDeleteEpisode(undefined)
+                  void removeDownloadedEpisode(target)
+                }}
+              >
+                {t('downloads.deleteConfirmAction')}
+              </Btn>
+            </div>
+          </>
+        )}
       </Modal>
     </div>
   )
