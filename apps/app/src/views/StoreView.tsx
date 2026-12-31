@@ -20,7 +20,7 @@ function PluginIcon({ iconUrl }: { iconUrl?: string }) {
   if (iconUrl && !failed) {
     return (
       <img
-        className="size-12 shrink-0 rounded-xl object-cover ring-1 ring-white/5"
+        className="size-10 shrink-0 rounded-lg object-cover ring-1 ring-white/5"
         src={iconUrl}
         alt=""
         loading="lazy"
@@ -29,8 +29,8 @@ function PluginIcon({ iconUrl }: { iconUrl?: string }) {
     )
   }
   return (
-    <div className="grid size-12 shrink-0 place-items-center rounded-xl bg-surface-2 text-muted">
-      <Icon name="plugins" size={20} />
+    <div className="grid size-10 shrink-0 place-items-center rounded-lg bg-surface-2 text-muted">
+      <Icon name="plugins" size={18} />
     </div>
   )
 }
@@ -190,7 +190,7 @@ export function StoreView({ runtime }: { runtime: AppRuntime }) {
       type="button"
       aria-pressed={active}
       onClick={() => setLangFilter(active ? 'all' : code)}
-      className={`inline-flex min-h-8 cursor-pointer items-center rounded-full border px-3 py-1 text-xs font-semibold transition-colors ${
+      className={`inline-flex min-h-7 cursor-pointer items-center rounded-full border px-2.5 py-0.5 text-[11px] font-semibold transition-colors ${
         active ? 'border-transparent bg-accent text-white' : 'border-line bg-surface text-muted hover:bg-surface-2 hover:text-fg'
       }`}
     >
@@ -204,7 +204,7 @@ export function StoreView({ runtime }: { runtime: AppRuntime }) {
       type="button"
       aria-pressed={active}
       onClick={() => setTypeFilter(type)}
-      className={`inline-flex min-h-8 cursor-pointer items-center rounded-full border px-3 py-1 text-xs font-semibold capitalize transition-colors ${
+      className={`inline-flex min-h-7 cursor-pointer items-center rounded-full border px-2.5 py-0.5 text-[11px] font-semibold capitalize transition-colors ${
         active ? 'border-transparent bg-accent text-white' : 'border-line bg-surface text-muted hover:bg-surface-2 hover:text-fg'
       }`}
     >
@@ -245,37 +245,37 @@ export function StoreView({ runtime }: { runtime: AppRuntime }) {
           <span className="hidden sm:inline">{t('store.addRepo')}</span>
         </Btn>
       </form>
-      <div className="mt-3 flex flex-wrap gap-2">
+      <div className="mt-2 flex flex-wrap gap-1.5">
         {repos.map((r) => (
-          <span key={r} className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-line bg-surface py-1.5 pl-3.5 pr-1.5 text-xs font-medium text-muted">
+          <span key={r} className="inline-flex max-w-full items-center gap-1 rounded-lg border border-line bg-surface py-0.5 pl-2.5 pr-1 text-[11px] font-medium text-muted">
             <span className="min-w-0 truncate">{r}</span>
             <button
               type="button"
               onClick={() => removeRepo(r)}
               aria-label={t('store.removeRepo', { url: r })}
-              className="touch-target grid size-6 shrink-0 cursor-pointer place-items-center rounded-full text-faint transition-colors hover:bg-danger-soft hover:text-danger"
+              className="grid size-6 shrink-0 cursor-pointer place-items-center rounded-md text-faint transition-colors hover:bg-danger-soft hover:text-danger"
             >
-              <Icon name="x" size={13} />
+              <Icon name="x" size={12} />
             </button>
           </span>
         ))}
       </div>
 
       {plugins.length > 0 && (
-        <div className="relative mt-4">
-          <Icon name="search" size={16} className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-faint" />
+        <div className="relative mt-3">
+          <Icon name="search" size={15} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-faint" />
           <TextInput
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder={t('store.searchPlaceholder')}
-            className="min-h-10 w-full pl-10 pr-9"
+            className="min-h-9 w-full pl-9 pr-8 text-sm"
           />
           {searchQuery && (
             <button
               type="button"
               onClick={() => setSearchQuery('')}
               aria-label={t('common.close')}
-              className="touch-target absolute right-2 top-1/2 grid size-6 -translate-y-1/2 cursor-pointer place-items-center rounded-full text-muted hover:bg-surface-3 hover:text-fg"
+              className="absolute right-1.5 top-1/2 grid size-7 -translate-y-1/2 cursor-pointer place-items-center rounded-full text-muted hover:bg-surface-3 hover:text-fg"
             >
               <Icon name="clear" size={14} />
             </button>
@@ -299,16 +299,16 @@ export function StoreView({ runtime }: { runtime: AppRuntime }) {
       />
 
       {plugins.length > 0 && (
-        <div className="mt-2 flex flex-col gap-2.5">
+        <div className="mt-2 flex flex-col gap-1.5">
           {availableLangs.length > 0 && (
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-xs font-bold uppercase tracking-wider text-muted">{t('store.language')}:</span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-muted">{t('store.language')}:</span>
               {langChip('all', langFilter === 'all', t('store.allLanguages'))}
               {availableLangs.map((l) => langChip(l, langFilter === l, l.toUpperCase()))}
             </div>
           )}
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs font-bold uppercase tracking-wider text-muted">{t('store.type')}:</span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-muted">{t('store.type')}:</span>
             {typeChip('all', typeFilter === 'all', t('store.allTypes'))}
             {MEDIA_TYPES.map((type) => typeChip(type, typeFilter === type, mediaTypeLabel(type)))}
           </div>
@@ -324,32 +324,32 @@ export function StoreView({ runtime }: { runtime: AppRuntime }) {
       ) : visible.length === 0 ? (
         <EmptyState icon="search" title={t('store.noMatchesTitle')} hint={t('store.noMatchesHint')} />
       ) : (
-        <div className="mt-4 flex flex-col gap-2">
+        <div className="mt-3 flex flex-col gap-1.5">
           {visible.map((p) => {
             const installedVer = runtime.installed.get(p.id)
             const updateAvailable = !!installedVer && isNewerVersion(p.version, installedVer)
             return (
-              <div key={p.id} className="flex flex-wrap items-center gap-3 rounded-2xl border border-line-soft bg-surface p-3 transition-colors hover:border-line sm:flex-nowrap">
+              <div key={p.id} className="flex items-center gap-2.5 rounded-xl border border-line-soft bg-surface px-2.5 py-2 transition-colors hover:border-line">
                 <PluginIcon iconUrl={p.iconUrl} />
                 <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-baseline gap-x-2">
-                    <strong className="text-sm font-bold">{p.name}</strong>
-                    <span className="text-xs text-faint">
+                  <div className="flex flex-wrap items-baseline gap-x-1.5">
+                    <strong className="truncate text-[13px] font-bold leading-snug">{p.name}</strong>
+                    <span className="text-[11px] text-faint">
                       {t('common.version', { version: p.version })}
                       {p.lang.length ? ` · ${p.lang.join(', ')}` : ''}
                     </span>
                   </div>
-                  <div className="text-xs font-medium capitalize text-muted">
+                  <div className="text-[11px] font-medium capitalize text-muted">
                     {p.mediaTypes.map(mediaTypeLabel).join(', ')}
                     {p.nsfw ? ` · ${t('store.nsfw')}` : ''}
                   </div>
-                  {p.description && <div className="mt-0.5 line-clamp-2 text-xs text-muted">{p.description}</div>}
+                  {p.description && <div className="mt-0.5 line-clamp-2 text-[11px] leading-snug text-muted">{p.description}</div>}
                 </div>
                 {installedVer ? (
-                  <Btn variant="outline" disabled={!updateAvailable || busy} className="ml-auto shrink-0" onClick={() => install(p)}>
+                  <Btn variant="outline" disabled={!updateAvailable || busy} className="ml-auto min-h-8 shrink-0 px-2.5 text-xs" onClick={() => install(p)}>
                     {!updateAvailable ? (
                       <>
-                        <Icon name="check" size={15} />
+                        <Icon name="check" size={14} />
                         {t('store.installed')}
                       </>
                     ) : (
@@ -357,8 +357,8 @@ export function StoreView({ runtime }: { runtime: AppRuntime }) {
                     )}
                   </Btn>
                 ) : (
-                  <Btn variant="primary" onClick={() => install(p)} disabled={busy} className="ml-auto shrink-0">
-                    <Icon name="download" size={15} />
+                  <Btn variant="primary" onClick={() => install(p)} disabled={busy} className="ml-auto min-h-8 shrink-0 px-2.5 text-xs">
+                    <Icon name="download" size={14} />
                     {t('store.install')}
                   </Btn>
                 )}

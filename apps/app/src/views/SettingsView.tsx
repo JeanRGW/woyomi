@@ -203,9 +203,12 @@ export function SettingsView({ runtime }: { runtime: AppRuntime }) {
         <h1 className="text-2xl font-extrabold tracking-tight md:text-3xl">{t('nav.settings')}</h1>
       </div>
 
-      <SectionHeading title={t('settings.language')} />
-      <div className="mb-4 rounded-2xl border border-line-soft bg-surface p-4">
+      <div className="mb-4 flex items-center justify-between gap-3 rounded-2xl border border-line-soft bg-surface px-4 py-3">
+        <label htmlFor="settings-language" className="text-sm font-bold">
+          {t('settings.language')}
+        </label>
         <SelectInput
+          id="settings-language"
           value={locale}
           aria-label={t('settings.language')}
           onChange={(e) => {

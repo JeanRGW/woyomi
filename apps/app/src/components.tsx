@@ -272,7 +272,7 @@ export function HomeRailSkeleton() {
     <div className="mb-6 rise-in" aria-hidden="true">
       <div className="mb-2 mt-6 h-6 w-36 animate-pulse rounded-lg bg-surface-2" />
       <div className="mb-2 mt-4 h-4 w-28 animate-pulse rounded bg-surface-2/70" />
-      <div className="rail no-scrollbar -mx-4 flex gap-3 overflow-x-auto px-4 pb-1 md:-mx-8 md:px-8">
+      <div className="rail no-scrollbar -mx-4 flex gap-3 overflow-x-auto px-4 pb-1 scroll-px-4 md:-mx-8 md:px-8 md:scroll-px-8">
         {Array.from({ length: 8 }).map((_, i) => (
           <div key={i} className="w-[7.5rem] shrink-0 sm:w-32 md:w-36">
             <div className="aspect-[2/3] w-full animate-pulse rounded-xl bg-surface-2 ring-1 ring-white/5" />
@@ -328,16 +328,16 @@ export function MediaDetailSkeleton() {
 
 export function PluginRowSkeleton({ count = 4 }: { count?: number }) {
   return (
-    <div className="mt-2 flex flex-col gap-2" aria-hidden="true">
+    <div className="mt-2 flex flex-col gap-1.5" aria-hidden="true">
       {Array.from({ length: count }).map((_, i) => (
-        <div key={i} className="flex items-center gap-3 rounded-2xl border border-line-soft bg-surface p-3">
-          <div className="size-12 shrink-0 animate-pulse rounded-xl bg-surface-2" />
+        <div key={i} className="flex items-center gap-2.5 rounded-xl border border-line-soft bg-surface px-2.5 py-2">
+          <div className="size-10 shrink-0 animate-pulse rounded-lg bg-surface-2" />
           <div className="min-w-0 flex-1">
-            <div className="h-4 w-1/3 animate-pulse rounded bg-surface-2" />
-            <div className="mt-2 h-3 w-1/4 animate-pulse rounded bg-surface-2/70" />
-            <div className="mt-2 h-3 w-3/4 animate-pulse rounded bg-surface-2/50" />
+            <div className="h-3.5 w-1/3 animate-pulse rounded bg-surface-2" />
+            <div className="mt-1.5 h-2.5 w-1/4 animate-pulse rounded bg-surface-2/70" />
+            <div className="mt-1.5 h-2.5 w-3/4 animate-pulse rounded bg-surface-2/50" />
           </div>
-          <div className="h-10 w-24 shrink-0 animate-pulse rounded-xl bg-surface-2" />
+          <div className="h-8 w-20 shrink-0 animate-pulse rounded-xl bg-surface-2" />
         </div>
       ))}
     </div>

@@ -318,7 +318,7 @@ function SectionRail({
     <div className="rise-in">
       <h3 className="mb-2 mt-4 text-sm font-bold text-muted">{section.title}</h3>
       {error && <Banner tone="error">{error}</Banner>}
-      <div className="rail no-scrollbar -mx-4 flex gap-3 overflow-x-auto px-4 pb-1 md:-mx-8 md:px-8">
+      <div className="rail no-scrollbar -mx-4 flex gap-3 overflow-x-auto px-4 pb-1 scroll-px-4 md:-mx-8 md:px-8 md:scroll-px-8">
         {result
           ? result.items.map((m) => <MediaCard key={m.id} media={m} className="w-[7.5rem] shrink-0 sm:w-32 md:w-36" />)
           : !error &&
