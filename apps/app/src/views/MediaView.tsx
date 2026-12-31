@@ -496,39 +496,30 @@ export function MediaView({ runtime, sourceId, mediaId }: { runtime: AppRuntime;
   return (
     <div className="relative min-h-full">
       {displayCoverUrl && (
-        <div className="pointer-events-none absolute inset-x-0 top-0 h-80 overflow-hidden">
+        <div className="pointer-events-none absolute inset-x-0 top-0 h-96 overflow-hidden sm:h-80">
           <img src={heroCoverUrl} alt="" className="h-full w-full scale-125 object-cover opacity-30 blur-3xl" onError={(e) => (e.currentTarget.hidden = true)} />
           <div className="absolute inset-0 bg-gradient-to-b from-ink/20 via-ink/60 to-ink" />
         </div>
       )}
       <div className="relative mx-auto w-full max-w-4xl px-4 py-5 md:px-8 md:py-8">
         <BackButton />
-        <div className="flex flex-col gap-4 sm:flex-row md:gap-6">
-          <div className="w-32 shrink-0 overflow-hidden rounded-2xl shadow-2xl shadow-black/50 ring-1 ring-white/10 sm:w-36 md:w-44">
+        <div className="flex flex-col items-center gap-4 text-center sm:flex-row sm:items-start sm:text-left md:gap-6">
+          <div className="w-40 shrink-0 overflow-hidden rounded-2xl shadow-2xl shadow-black/50 ring-1 ring-white/10 md:w-44">
             <CoverArt media={media} coverUrl={displayCoverUrl} />
           </div>
-          <div className="min-w-0 flex-1 pt-1">
-            <h1 className="text-xl font-extrabold leading-tight tracking-tight md:text-3xl">{media.title}</h1>
-            <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider">
+          <div className="flex w-full min-w-0 flex-1 flex-col items-center pt-1 sm:items-start">
+            <h1 className="text-xl font-extrabold leading-tight tracking-tight text-balance sm:text-2xl md:text-3xl">{media.title}</h1>
+            <div className="mt-2.5 flex flex-wrap items-center justify-center gap-1.5 text-[11px] font-bold uppercase tracking-wider sm:justify-start">
               <span className="rounded-full bg-accent-soft px-2.5 py-1 text-accent">{t(mediaTypeLabelKey(media.type))}</span>
               <span className="rounded-full bg-surface-2 px-2.5 py-1 text-muted">{media.sourceId}</span>
               {media.status && <span className="rounded-full bg-surface-2 px-2.5 py-1 text-muted">{t(mediaStatusLabelKey(media.status))}</span>}
             </div>
-            {uniqueTags.length > 0 && (
-              <div className="mt-3 flex flex-wrap gap-1.5">
-                {uniqueTags.map((tag) => (
-                  <span key={tag} className="rounded-full border border-line px-2.5 py-0.5 text-[11px] font-medium text-muted">
-                    {tag}
-                  </span>
-                ))}
-              </div>
-            )}
-            <div className="mt-4 flex flex-wrap items-center gap-2">
+            <div className="mt-4 flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:flex-wrap sm:items-center">
               {nextUnseenEpisode && (
                 <Btn
                   variant="primary"
                   onClick={() => openEpisode(nextUnseenEpisode)}
-                  className="gap-2"
+                  className="min-h-11 w-full gap-2 sm:min-h-10 sm:w-auto"
                 >
                   <Icon name={video ? 'play' : 'bookOpen'} size={16} />
                   {seen.size > 0
@@ -536,37 +527,50 @@ export function MediaView({ runtime, sourceId, mediaId }: { runtime: AppRuntime;
                     : t(video ? 'media.startWatching' : 'media.startReading')}
                 </Btn>
               )}
-              <SelectInput
-                aria-label={t('media.addToLibrary')}
-                value={entry?.status ?? ''}
-                onChange={(e) => e.target.value && void setStatus(e.target.value as LibraryStatus)}
-              >
-                <option value="" disabled>
-                  {t('media.addToLibrary')}
-                </option>
-                {STATUSES.map((s) => (
-                  <option key={s} value={s}>
-                    {t(libraryStatusLabelKey(s, media.type))}
-                  </option>
-                ))}
-              </SelectInput>
-              {entry && (
-                <Btn
-                  variant="danger"
-                  onClick={async () => {
-                    try {
-                      await runtime.store.remove(entry.media.id)
-                      await runtime.cleanupMediaPage(entry.media.id)
-                      setEntry(undefined)
-                    } catch (e) {
-                      showToast(e instanceof Error ? e.message : String(e), { tone: 'error' })
-                    }
-                  }}
+              <div className="flex w-full items-center gap-2 sm:w-auto">
+                <SelectInput
+                  aria-label={t('media.addToLibrary')}
+                  value={entry?.status ?? ''}
+                  onChange={(e) => e.target.value && void setStatus(e.target.value as LibraryStatus)}
+                  className="min-h-11 min-w-0 flex-1 sm:min-h-10 sm:flex-none"
                 >
-                  {t('media.remove')}
-                </Btn>
-              )}
+                  <option value="" disabled>
+                    {t('media.addToLibrary')}
+                  </option>
+                  {STATUSES.map((s) => (
+                    <option key={s} value={s}>
+                      {t(libraryStatusLabelKey(s, media.type))}
+                    </option>
+                  ))}
+                </SelectInput>
+                {entry && (
+                  <Btn
+                    variant="danger"
+                    className="min-h-11 shrink-0 sm:min-h-10"
+                    onClick={async () => {
+                      try {
+                        await runtime.store.remove(entry.media.id)
+                        await runtime.cleanupMediaPage(entry.media.id)
+                        setEntry(undefined)
+                      } catch (e) {
+                        showToast(e instanceof Error ? e.message : String(e), { tone: 'error' })
+                      }
+                    }}
+                  >
+                    {t('media.remove')}
+                  </Btn>
+                )}
+              </div>
             </div>
+            {uniqueTags.length > 0 && (
+              <div className="mt-4 flex flex-wrap justify-center gap-1.5 sm:justify-start">
+                {uniqueTags.map((tag) => (
+                  <span key={tag} className="rounded-full border border-line bg-surface/50 px-2.5 py-0.5 text-[11px] font-medium text-muted">
+                    {tag}
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
         </div>
 
@@ -574,14 +578,14 @@ export function MediaView({ runtime, sourceId, mediaId }: { runtime: AppRuntime;
           <div className="mt-6">
             <div
               ref={synopsisRef}
-              className={`prose-body ${synopsisExpanded ? '' : 'line-clamp-3'}`}
+              className={`prose-body max-w-none text-justify hyphens-auto ${synopsisExpanded ? '' : 'line-clamp-3'}`}
               dangerouslySetInnerHTML={{ __html: descriptionHtml }}
             />
             {(synopsisClamped || synopsisExpanded) && (
               <button
                 type="button"
                 onClick={() => setSynopsisExpanded((prev) => !prev)}
-                className="mt-1.5 inline-flex cursor-pointer items-center gap-1 text-xs font-bold text-accent hover:underline"
+                className="mt-2 inline-flex cursor-pointer items-center gap-1 text-xs font-bold text-accent hover:underline"
               >
                 {synopsisExpanded ? t('media.readLess') : t('media.readMore')}
               </button>

@@ -112,6 +112,9 @@ body {
 .prose-body p {
   margin: 0 0 10px;
 }
+.prose-body p:last-child {
+  margin-bottom: 0;
+}
 .prose-body h1,
 .prose-body h2,
 .prose-body h3,

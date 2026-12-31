@@ -290,19 +290,20 @@ export function MediaDetailSkeleton() {
     <div className="relative min-h-full" aria-hidden="true">
       <div className="relative mx-auto w-full max-w-4xl px-4 py-5 md:px-8 md:py-8">
         <div className="mb-4 h-10 w-24 animate-pulse rounded-xl bg-surface/80" />
-        <div className="flex gap-4 md:gap-6">
-          <div className="w-28 shrink-0 overflow-hidden rounded-2xl sm:w-36 md:w-44">
+        <div className="flex flex-col items-center gap-4 sm:flex-row sm:items-start md:gap-6">
+          <div className="w-40 shrink-0 overflow-hidden rounded-2xl md:w-44">
             <div className="aspect-[2/3] w-full animate-pulse rounded-2xl bg-surface-2 ring-1 ring-white/10" />
           </div>
-          <div className="min-w-0 flex-1 pt-1">
+          <div className="flex w-full min-w-0 flex-1 flex-col items-center pt-1 sm:items-start">
             <div className="h-7 w-3/4 animate-pulse rounded-lg bg-surface-2 md:h-9" />
-            <div className="mt-3 flex flex-wrap gap-1.5">
+            <div className="mt-3 flex flex-wrap justify-center gap-1.5 sm:justify-start">
               <div className="h-6 w-16 animate-pulse rounded-full bg-surface-2" />
               <div className="h-6 w-20 animate-pulse rounded-full bg-surface-2" />
               <div className="h-6 w-16 animate-pulse rounded-full bg-surface-2" />
             </div>
-            <div className="mt-4 flex gap-2">
-              <div className="h-10 w-36 animate-pulse rounded-xl bg-surface-2" />
+            <div className="mt-4 flex w-full flex-col gap-2 sm:w-auto sm:flex-row">
+              <div className="h-11 w-full animate-pulse rounded-xl bg-surface-2 sm:h-10 sm:w-36" />
+              <div className="h-11 w-full animate-pulse rounded-xl bg-surface-2 sm:h-10 sm:w-32" />
             </div>
           </div>
         </div>

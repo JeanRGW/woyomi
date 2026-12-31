@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { Episode, Media, StreamKind, StreamSource } from '@woyomi/core'
 import { isVideoDownloadKind } from '../downloads'
 import { navigate } from '../App'
-import { goBackOrLibrary, recordOpen } from '../hooks'
+import { goBackOrLibrary } from '../hooks'
 import { useT } from '../i18n'
 import { type AppRuntime } from '../runtime'
 import { findAdjacent } from './reader/reader-nav'
@@ -82,7 +82,8 @@ function PlayerSession({ runtime, sourceId, mediaId, episodeId }: { runtime: App
             downloadedEpisodeIds
           })
           try {
-            await recordOpen(runtime, media, local.record.episode)
+            // Video episodes are marked seen by VideoPlayer once 85%+ watched.
+            await runtime.store.addHistory(media, local.record.episode)
           } catch (recordError) {
             console.warn('failed to record video open:', recordError)
           }
@@ -137,7 +138,8 @@ function PlayerSession({ runtime, sourceId, mediaId, episodeId }: { runtime: App
         })
 
         try {
-          await recordOpen(runtime, media, episode)
+          // Video episodes are marked seen by VideoPlayer once 85%+ watched.
+          await runtime.store.addHistory(media, episode)
         } catch (recordError) {
           console.warn('failed to record video open:', recordError)
         }

@@ -7,6 +7,49 @@ export type TimeRange =
   | { readonly start: number; readonly end: number }
 
 export const SWIPE_UNLOCK_THRESHOLD = 72
+export const SEEK_FEEDBACK_MS = 900
+export const SEEN_PROGRESS_THRESHOLD = 0.85
+
+export interface SeekAccumulatorState {
+  delta: number
+  at: number
+}
+
+/**
+ * Accumulates sequential relative seek deltas within `windowMs` while the
+ * direction stays the same. Switching direction or exceeding `windowMs` starts
+ * a fresh accumulation from `delta`.
+ */
+export function accumulateSeekDelta(
+  previous: SeekAccumulatorState | undefined,
+  delta: number,
+  now: number,
+  windowMs = SEEK_FEEDBACK_MS
+): SeekAccumulatorState {
+  if (!Number.isFinite(delta) || !Number.isFinite(now)) {
+    return { delta: 0, at: Number.isFinite(now) ? now : 0 }
+  }
+  const sameDirection =
+    previous !== undefined
+    && delta !== 0
+    && Math.sign(previous.delta) === Math.sign(delta)
+  const withinWindow = previous !== undefined && now >= previous.at && now - previous.at <= windowMs
+  if (sameDirection && withinWindow) {
+    return { delta: previous.delta + delta, at: now }
+  }
+  return { delta, at: now }
+}
+
+/**
+ * Returns true when playback progress has reached the seen threshold (>= 85%)
+ * for a finite VOD stream. Live streams or unknown durations return false.
+ */
+export function isEpisodeSeenProgress(currentTime: number, duration: number, isLive = false): boolean {
+  if (isLive) return false
+  if (!Number.isFinite(currentTime) || !Number.isFinite(duration)) return false
+  if (duration <= 0 || currentTime < 0) return false
+  return currentTime / duration >= SEEN_PROGRESS_THRESHOLD
+}
 
 export interface SwipeUnlockResult {
   /** Normalized progress from 0 to 1 */

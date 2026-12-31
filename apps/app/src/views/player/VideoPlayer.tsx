@@ -27,6 +27,7 @@ import {
   type PlayerFit
 } from './player-prefs'
 import {
+  accumulateSeekDelta,
   calculateSwipeUnlock,
   clampSeekTarget,
   decideStallRecovery,
@@ -36,12 +37,15 @@ import {
   getStreamIdentity,
   getStreamLabels,
   getVodDuration,
+  isEpisodeSeenProgress,
   isMainHlsFragment,
   isLiveStream,
   isResumeEligible,
   playbackFragmentContains,
+  SEEK_FEEDBACK_MS,
   splitStreamOptions,
-  type PlaybackFragment
+  type PlaybackFragment,
+  type SeekAccumulatorState
 } from './player-state'
 import {
   canUsePictureInPicture,
@@ -280,6 +284,9 @@ export function VideoPlayer({
   const currentTimeRef = useRef(0)
   const hideTimerRef = useRef<number>()
   const feedbackTimerRef = useRef<number>()
+  const seekAccumulatorRef = useRef<SeekAccumulatorState>()
+  const lastDoubleTapSeekRef = useRef<{ time: number; zone: 'left' | 'right' }>()
+  const markedSeenRef = useRef(false)
   const resumeTimerRef = useRef<number>()
   const lockHintTimerRef = useRef<number>()
   const tapTimerRef = useRef<number>()
@@ -507,6 +514,20 @@ export function VideoPlayer({
   useEffect(() => {
     const video = videoRef.current
     if (!video) return
+    markedSeenRef.current = false
+
+    const maybeMarkSeen = (forceEnded = false) => {
+      if (markedSeenRef.current || isLiveRef.current || hlsLiveRef.current) return
+      if (!forceEnded && (!initialRestoreDoneRef.current || pendingSeekRef.current)) return
+      const timelineDuration = getVodDuration(video.duration, toTimeRanges(video.seekable))
+      if (forceEnded || isEpisodeSeenProgress(video.currentTime, timelineDuration, isLiveRef.current)) {
+        markedSeenRef.current = true
+        void runtime.store.setSeen(media.id, episode.id).catch((seenError: unknown) => {
+          markedSeenRef.current = false
+          console.warn('failed to mark episode seen:', seenError)
+        })
+      }
+    }
 
     const syncTimeline = () => {
       const ranges = toTimeRanges(video.seekable)
@@ -590,6 +611,7 @@ export function VideoPlayer({
       setAutoNextCancelled(false)
       autoNextFiredRef.current = false
       clearPlaybackPosition(runtime.engine.prefs, episode.id)
+      maybeMarkSeen(true)
     }
     // Confirms a restore seek tracked by restorePlayback. A seek that missed
     // (element wasn't ready) is retried once on the next signal; once
@@ -650,6 +672,7 @@ export function VideoPlayer({
       syncTimeline()
       syncBuffered()
       settlePendingSeek()
+      maybeMarkSeen()
       const now = Date.now()
       if (canPersistPosition() && now - lastPositionSaveRef.current >= 5000) {
         lastPositionSaveRef.current = now
@@ -681,6 +704,7 @@ export function VideoPlayer({
       setCurrentTime(video.currentTime)
       syncBuffered()
       settlePendingSeek()
+      maybeMarkSeen()
     }
     const onProgress = () => {
       syncTimeline()
@@ -755,7 +779,7 @@ export function VideoPlayer({
       document.removeEventListener('visibilitychange', onVisibilityChange)
       window.removeEventListener('pagehide', onPageHide)
     }
-  }, [runtime.engine.prefs, episode.id])
+  }, [runtime.engine.prefs, runtime.store, media.id, episode.id])
 
   useEffect(() => {
     const video = videoRef.current
@@ -830,6 +854,7 @@ export function VideoPlayer({
       if (fallbackIndex >= 0) {
         recordPlayerDebug(runtime.engine.prefs, 'fallback', { index: fallbackIndex, audio: selectedStream?.audio ?? '' })
         pendingPlaybackRef.current = { time: getEffectivePlaybackTime(), play: playIntentRef.current }
+        seekAccumulatorRef.current = undefined
         setSeekFeedback(translateRef.current('player.tryingAnotherStream'))
         window.clearTimeout(feedbackTimerRef.current)
         feedbackTimerRef.current = window.setTimeout(() => setSeekFeedback(undefined), 2200)
@@ -1604,7 +1629,7 @@ export function VideoPlayer({
     void video.play().catch(() => setPaused(true))
   }
 
-  function seekTo(target: number): void {
+  function applySeek(target: number): void {
     const video = videoRef.current
     if (!video || video.seekable.length === 0) return
     const clamped = clampToMedia(video, target)
@@ -1612,6 +1637,11 @@ export function VideoPlayer({
     video.currentTime = clamped
     setCurrentTime(clamped)
     setGestureSeekTime(undefined)
+  }
+
+  function seekTo(target: number): void {
+    seekAccumulatorRef.current = undefined
+    applySeek(target)
   }
 
   function previewSeek(target: number): void {
@@ -1632,14 +1662,26 @@ export function VideoPlayer({
   function seekBy(seconds: number): void {
     const video = videoRef.current
     if (!video || video.seekable.length === 0) return
-    seekTo(video.currentTime + seconds)
-    showSeekFeedback(seconds < 0 ? t('player.seekBackFeedback', { seconds: Math.abs(seconds) }) : t('player.seekForwardFeedback', { seconds }))
+    applySeek(video.currentTime + seconds)
+    const accumulated = accumulateSeekDelta(seekAccumulatorRef.current, seconds, Date.now(), SEEK_FEEDBACK_MS)
+    seekAccumulatorRef.current = accumulated
+    const total = accumulated.delta
+    showSeekFeedback(
+      total < 0
+        ? t('player.seekBackFeedback', { seconds: Math.abs(total) })
+        : t('player.seekForwardFeedback', { seconds: total }),
+      { preserveAccumulator: true }
+    )
   }
 
-  function showSeekFeedback(message: string): void {
+  function showSeekFeedback(message: string, options?: { preserveAccumulator?: boolean }): void {
+    if (!options?.preserveAccumulator) seekAccumulatorRef.current = undefined
     setSeekFeedback(message)
     window.clearTimeout(feedbackTimerRef.current)
-    feedbackTimerRef.current = window.setTimeout(() => setSeekFeedback(undefined), 900)
+    feedbackTimerRef.current = window.setTimeout(() => {
+      setSeekFeedback(undefined)
+      seekAccumulatorRef.current = undefined
+    }, SEEK_FEEDBACK_MS)
   }
 
   function setVolume(nextVolume: number): void {
@@ -1877,6 +1919,8 @@ export function VideoPlayer({
     gestureRef.current = undefined
     gestureTargetRef.current = undefined
     lastTapRef.current = undefined
+    lastDoubleTapSeekRef.current = undefined
+    seekAccumulatorRef.current = undefined
     window.clearTimeout(tapTimerRef.current)
     setGestureSeekTime(undefined)
     setSeekFeedback(undefined)
@@ -2000,13 +2044,33 @@ export function VideoPlayer({
     const x = gesture.startX
     const zone = x < gesture.width / 3 ? 'left' : x >= (gesture.width * 2) / 3 ? 'right' : 'center'
     const now = Date.now()
+    const lastDoubleTap = lastDoubleTapSeekRef.current
+    if (
+      (zone === 'left' || zone === 'right')
+      && lastDoubleTap
+      && lastDoubleTap.zone === zone
+      && now - lastDoubleTap.time <= SEEK_FEEDBACK_MS
+    ) {
+      window.clearTimeout(tapTimerRef.current)
+      lastTapRef.current = undefined
+      lastDoubleTapSeekRef.current = { time: now, zone }
+      seekBy(zone === 'left' ? -10 : 10)
+      return
+    }
+    lastDoubleTapSeekRef.current = undefined
     const lastTap = lastTapRef.current
     if (lastTap && lastTap.zone === zone && now - lastTap.time <= 300) {
       window.clearTimeout(tapTimerRef.current)
       lastTapRef.current = undefined
-      if (zone === 'left') seekBy(-10)
-      else if (zone === 'right') seekBy(10)
-      else togglePlayback()
+      if (zone === 'left') {
+        lastDoubleTapSeekRef.current = { time: now, zone }
+        seekBy(-10)
+      } else if (zone === 'right') {
+        lastDoubleTapSeekRef.current = { time: now, zone }
+        seekBy(10)
+      } else {
+        togglePlayback()
+      }
       return
     }
     lastTapRef.current = { time: now, zone }

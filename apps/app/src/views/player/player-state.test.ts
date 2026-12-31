@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { StreamSource } from '@woyomi/core'
 import {
+  accumulateSeekDelta,
   calculateSwipeUnlock,
   clampSeekTarget,
   decideStallRecovery,
@@ -12,11 +13,14 @@ import {
   getStreamIdentity,
   getStreamLabels,
   getVodDuration,
+  isEpisodeSeenProgress,
   isMainHlsFragment,
   isLiveStream,
   isResumeEligible,
   normalizeTimeRanges,
   playbackFragmentContains,
+  SEEK_FEEDBACK_MS,
+  SEEN_PROGRESS_THRESHOLD,
   splitStreamOptions,
   SWIPE_UNLOCK_THRESHOLD
 } from './player-state'
@@ -563,5 +567,68 @@ describe('splitStreamOptions', () => {
   it('falls back to the kind when a stream has no quality label', () => {
     const split = splitStreamOptions([{ url: 'https://cdn.test/a.mp4', kind: 'mp4' }])
     expect(split.quality).toEqual([{ value: 'stream:0', label: 'MP4' }])
+  })
+})
+
+describe('accumulateSeekDelta', () => {
+  it('accumulates sequential forward skips within the feedback window', () => {
+    const first = accumulateSeekDelta(undefined, 10, 1000)
+    expect(first).toEqual({ delta: 10, at: 1000 })
+
+    const second = accumulateSeekDelta(first, 10, 1400)
+    expect(second).toEqual({ delta: 20, at: 1400 })
+
+    const third = accumulateSeekDelta(second, 10, 1400 + SEEK_FEEDBACK_MS)
+    expect(third).toEqual({ delta: 30, at: 1400 + SEEK_FEEDBACK_MS })
+  })
+
+  it('accumulates sequential backward skips within the feedback window', () => {
+    const first = accumulateSeekDelta(undefined, -10, 1000)
+    const second = accumulateSeekDelta(first, -10, 1300)
+    const third = accumulateSeekDelta(second, -10, 1800)
+    expect(third).toEqual({ delta: -30, at: 1800 })
+  })
+
+  it('resets accumulation when the seek direction reverses', () => {
+    const forward = accumulateSeekDelta(accumulateSeekDelta(undefined, 10, 1000), 10, 1200)
+    expect(forward.delta).toBe(20)
+
+    const reversed = accumulateSeekDelta(forward, -10, 1400)
+    expect(reversed).toEqual({ delta: -10, at: 1400 })
+
+    const furtherBack = accumulateSeekDelta(reversed, -10, 1600)
+    expect(furtherBack).toEqual({ delta: -20, at: 1600 })
+  })
+
+  it('resets accumulation after the feedback window expires', () => {
+    const first = accumulateSeekDelta(undefined, 10, 1000)
+    const expired = accumulateSeekDelta(first, 10, 1000 + SEEK_FEEDBACK_MS + 1)
+    expect(expired).toEqual({ delta: 10, at: 1000 + SEEK_FEEDBACK_MS + 1 })
+  })
+
+  it('handles non-finite inputs safely', () => {
+    expect(accumulateSeekDelta(undefined, NaN, 1000)).toEqual({ delta: 0, at: 1000 })
+    expect(accumulateSeekDelta(undefined, 10, NaN)).toEqual({ delta: 0, at: 0 })
+  })
+})
+
+describe('isEpisodeSeenProgress', () => {
+  it('requires at least 85% watched for finite VOD durations', () => {
+    expect(SEEN_PROGRESS_THRESHOLD).toBe(0.85)
+    expect(isEpisodeSeenProgress(0, 1440)).toBe(false)
+    expect(isEpisodeSeenProgress(1223, 1440)).toBe(false)
+    expect(isEpisodeSeenProgress(1224, 1440)).toBe(true) // exact 85%
+    expect(isEpisodeSeenProgress(1400, 1440)).toBe(true)
+    expect(isEpisodeSeenProgress(1440, 1440)).toBe(true)
+  })
+
+  it('returns false for live streams and invalid or unknown durations', () => {
+    expect(isEpisodeSeenProgress(1300, 1440, true)).toBe(false)
+    expect(isEpisodeSeenProgress(100, 0)).toBe(false)
+    expect(isEpisodeSeenProgress(100, -10)).toBe(false)
+    expect(isEpisodeSeenProgress(100, Infinity)).toBe(false)
+    expect(isEpisodeSeenProgress(100, NaN)).toBe(false)
+    expect(isEpisodeSeenProgress(-1, 100)).toBe(false)
+    expect(isEpisodeSeenProgress(NaN, 100)).toBe(false)
   })
 })
