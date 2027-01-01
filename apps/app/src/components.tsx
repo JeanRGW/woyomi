@@ -93,7 +93,7 @@ export function TextInput({ className = '', ...props }: InputHTMLAttributes<HTML
 export function SelectInput({ className = '', ...props }: SelectHTMLAttributes<HTMLSelectElement>) {
   return (
     <select
-      className={`min-h-10 max-w-full cursor-pointer rounded-xl border border-line bg-surface-2 px-3 text-base font-medium text-fg focus:border-accent focus:outline-none md:text-sm ${className}`}
+      className={`select-input min-h-10 max-w-full cursor-pointer rounded-xl border border-line bg-surface-2 pl-3 pr-9 text-base font-medium text-fg focus:border-accent focus:outline-none md:text-sm ${className}`}
       {...props}
     />
   )
