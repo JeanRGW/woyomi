@@ -544,6 +544,15 @@ export function SettingsView({ runtime }: { runtime: AppRuntime }) {
           />
         </label>
       </div>
+
+      <SectionHeading title={t('settings.about')} />
+      <div className="flex flex-col gap-1.5 rounded-2xl border border-line-soft bg-surface p-4">
+        <div className="text-sm font-bold">{t('settings.privacyPolicy')}</div>
+        <p className="text-xs leading-relaxed text-muted">{t('settings.privacyHint')}</p>
+        <p className="text-[11px] text-faint">
+          <code className="select-all break-all text-muted">https://github.com/JeanRGW/woyomi/blob/main/PRIVACY.md</code>
+        </p>
+      </div>
     </Page>
   )
 }

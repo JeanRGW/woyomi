@@ -171,7 +171,7 @@ export function App() {
     return (
       <div className="grid h-full place-items-center bg-ink">
         <div className="flex flex-col items-center gap-3">
-          <img src={logoUrl} alt="woyomi" className="h-10" />
+          <img src={logoUrl} alt="Woyomi" className="h-10" />
           {initError === null ? (
             <p className="text-sm text-muted">{t('common.loadingEngine')}</p>
           ) : (
@@ -195,7 +195,7 @@ export function App() {
       {!bare && (
         <aside className="hidden w-60 shrink-0 flex-col border-r border-line-soft bg-surface/30 md:flex">
           <div className="flex items-center px-5 pb-6 pt-6">
-            <img src={logoUrl} alt="woyomi" className="h-7" />
+            <img src={logoUrl} alt="Woyomi" className="h-7" />
           </div>
           <nav aria-label={t('nav.main')} className="flex flex-col gap-1 px-3">
             {tabs.map((tab) => {

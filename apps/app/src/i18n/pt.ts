@@ -225,6 +225,7 @@ export const pt: Messages = {
   'store.update': 'Atualizar ({version})',
   'store.install': 'Instalar',
   'store.installedMessage': '{name} {version} instalado',
+  'store.disclaimer': 'O Woyomi não hospeda, inclui nem fornece conteúdo de mídia e não é afiliado a repositórios de plugins de terceiros. Você é responsável pelas fontes que adicionar.',
 
   // settings
   'settings.plugins': 'Plugins',
@@ -249,7 +250,7 @@ export const pt: Messages = {
   'settings.saveProxy': 'Salvar proxy',
   'settings.testConnection': 'Testar conexão',
   'settings.librarySync': 'Sincronização da biblioteca',
-  'settings.syncHint': 'Sincronize biblioteca, progresso e histórico com um servidor woyomi auto-hospedado.',
+  'settings.syncHint': 'Sincronize biblioteca, progresso e histórico com um servidor Woyomi auto-hospedado.',
   'settings.syncServer': 'URL do servidor de sincronização',
   'settings.syncUser': 'Usuário da sincronização',
   'settings.syncUserPlaceholder': 'Usuário',
@@ -273,6 +274,9 @@ export const pt: Messages = {
   'settings.language': 'Idioma',
   'settings.lang.en': 'English',
   'settings.lang.pt': 'Português',
+  'settings.about': 'Sobre',
+  'settings.privacyPolicy': 'Política de privacidade',
+  'settings.privacyHint': 'O Woyomi armazena sua biblioteca localmente e não coleta telemetria nem dados de uso.',
 
   // plugin settings
   'pluginSettings.title': 'Configurações de plugins',

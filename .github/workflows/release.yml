@@ -141,6 +141,6 @@ jobs:
           tauriScript: pnpm tauri
           releaseId: ${{ needs.create-release.outputs.release_id }}
           mobile: android
-          args: --target aarch64 --apk
+          args: --target aarch64 --apk --aab
           uploadUpdaterJson: false
           uploadUpdaterSignatures: false

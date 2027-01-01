@@ -367,6 +367,10 @@ export function StoreView({ runtime }: { runtime: AppRuntime }) {
           })}
         </div>
       )}
+
+      <p className="mt-6 text-center text-[11px] leading-relaxed text-faint">
+        {t('store.disclaimer')}
+      </p>
     </Page>
   )
 }

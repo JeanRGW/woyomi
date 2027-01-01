@@ -230,6 +230,7 @@ const en = {
     'store.update': 'Update ({version})',
     'store.install': 'Install',
     'store.installedMessage': 'Installed {name} {version}',
+    'store.disclaimer': 'Woyomi does not host, bundle, or provide any media content and is not affiliated with third-party plugin repositories. You are responsible for the sources you add.',
 
     // settings
     'settings.plugins': 'Plugins',
@@ -254,7 +255,7 @@ const en = {
     'settings.saveProxy': 'Save proxy',
     'settings.testConnection': 'Test connection',
     'settings.librarySync': 'Library sync',
-    'settings.syncHint': 'Sync library, progress, and history with a self-hosted woyomi server.',
+    'settings.syncHint': 'Sync library, progress, and history with a self-hosted Woyomi server.',
     'settings.syncServer': 'Sync server URL',
     'settings.syncUser': 'Sync user',
     'settings.syncUserPlaceholder': 'User',
@@ -278,6 +279,9 @@ const en = {
     'settings.language': 'Language',
     'settings.lang.en': 'English',
     'settings.lang.pt': 'Português',
+    'settings.about': 'About',
+    'settings.privacyPolicy': 'Privacy policy',
+    'settings.privacyHint': 'Woyomi stores your library locally and collects no analytics or telemetry.',
 
     // plugin settings
     'pluginSettings.title': 'Plugin settings',

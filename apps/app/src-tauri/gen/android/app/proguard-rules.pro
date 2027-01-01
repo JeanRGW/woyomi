@@ -5,7 +5,9 @@
 # For more details, see
 #   http://developer.android.com/guide/developing/tools/proguard.html
 
+-keepattributes *Annotation*
 -keep class app.rgw.woyomi.** { *; }
 -keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
     native <methods>;
 }
